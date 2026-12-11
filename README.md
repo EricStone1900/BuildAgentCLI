@@ -13,7 +13,9 @@ npm link
 jackcli --help
 ```
 
-`npm link` 将 `jackcli` 加入 npm 的全局可执行目录。修改源码后运行 `npm run build` 即可刷新已链接的命令。
+`npm run build` 使用 esbuild 将项目源码打包到 `dist/cli.mjs`，运行时依赖由 npm 安装。执行 `npm link` 后，`jackcli` 和 `build-agent` 都会指向这个入口。修改源码后重新构建即可刷新已链接的命令。
+
+运行 `npm pack` 会自动构建并生成可安装的 `.tgz` 包。
 
 在运行命令的目录中创建 `.env`，参考 `.env.example` 设置 `DS_API_KEY`。也可以在 shell 中导出 `DS_API_KEY`，供任意目录下启动的命令使用。
 
