@@ -1,0 +1,25 @@
+{
+  "name": "build-agent-cli",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A TypeScript CLI for a terminal-based coding agent",
+  "type": "module",
+  "bin": {
+    "build-agent": "dist/cli.js"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/cli.js",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "typescript": "^5.8.3"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.20.0"
+  }
+}
