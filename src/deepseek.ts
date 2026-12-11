@@ -12,13 +12,15 @@ export type ChatReply = {
   stopReason: string | null;
 };
 
-export function createDeepSeekClient() {
+export function createDeepSeekClient(
+  { model, systemPrompt }: { model?: string; systemPrompt?: string } = {},
+) {
   const apiKey = process.env.DS_API_KEY?.trim();
   if (!apiKey) {
     throw new Error("请在环境变量或当前目录的 .env 中设置 DS_API_KEY。");
   }
 
-  const model = process.env.MODEL_NAME?.trim() || "deepseek-flash";
+  const modelName = model ?? (process.env.MODEL_NAME?.trim() || "deepseek-flash");
   const client = new Anthropic({
     apiKey,
     baseURL: "https://api.deepseek.com/anthropic",
@@ -31,9 +33,10 @@ export function createDeepSeekClient() {
       try {
         const response = await client.messages.create(
           {
-            model,
+            model: modelName,
             max_tokens: 1024,
             thinking: { type: "disabled" },
+            system: systemPrompt,
             messages,
           },
           { signal },
