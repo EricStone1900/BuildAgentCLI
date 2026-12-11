@@ -1,0 +1,143 @@
+import { spawn } from "node:child_process";
+import { constants } from "node:os";
+import { StringDecoder } from "node:string_decoder";
+
+export const DEFAULT_TIMEOUT_MS = 30_000;
+export const MAX_TIMEOUT_MS = 2_147_483_647;
+const KILL_GRACE_MS = 3_000;
+const MAX_OUTPUT_BYTES = 1024 * 1024;
+
+const dangerousCommands = [
+  { pattern: /\brm\s+(?:[^\n;&|]*?\s)?["']?\/+(?:\*)?["']?(?=$|[\s;&|<>])/, reason: "删除根目录或其内容" },
+  { pattern: /\bmkfs\b/, reason: "格式化文件系统" },
+  { pattern: /\bdd\b[^\n;&|]*\bof=["']?\/dev\//, reason: "直接写入设备" },
+  { pattern: />\s*["']?\/dev\/(?:sd|vd|nvme|disk|rdisk|mmcblk)/, reason: "重定向到磁盘设备" },
+  { pattern: /\b(?:shutdown|reboot|poweroff|halt)\b/, reason: "关闭或重启系统" },
+  { pattern: /:\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/, reason: "无限派生进程" },
+];
+
+export function isDangerous(command: string): string | undefined {
+  return dangerousCommands.find(({ pattern }) => pattern.test(command))?.reason;
+}
+
+type ShellResult = {
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+  timedOut: boolean;
+  error?: string;
+};
+
+function collectOutput() {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  let truncated = false;
+
+  return {
+    append(chunk: Buffer) {
+      const remaining = MAX_OUTPUT_BYTES - size;
+      if (chunk.length > remaining) truncated = true;
+      if (remaining === 0) return;
+      const kept = chunk.subarray(0, remaining);
+      chunks.push(kept);
+      size += kept.length;
+    },
+    text() {
+      const buffer = Buffer.concat(chunks, size);
+      if (!truncated) return buffer.toString("utf8");
+      // 截断点可能落在一个 UTF-8 字符的中间。
+      return new StringDecoder("utf8").write(buffer) + "\n[输出已截断]\n";
+    },
+  };
+}
+
+export async function execShell(command: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<ShellResult> {
+  const failure = (error: string): ShellResult => ({
+    stdout: "", stderr: "", exitCode: 1, timedOut: false, error,
+  });
+
+  if (!command.trim()) return failure("请提供要执行的命令。");
+  const danger = isDangerous(command);
+  if (danger) return failure(`[安全拦截] ${danger}。`);
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_TIMEOUT_MS) {
+    return failure("超时时间超出允许范围。");
+  }
+  if (process.platform === "win32") return failure("exec 需要支持 Unix 进程组的环境。");
+
+  return new Promise((resolve) => {
+    // 在 Unix 上创建独立进程组，使终止信号可以发送给同组的派生进程。
+    const child = spawn("/bin/sh", ["-c", command], {
+      detached: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const stdout = collectOutput();
+    const stderr = collectOutput();
+    let error: string | undefined;
+    let exitCode = 1;
+    let closed = false;
+    let stopReason: "timeout" | "SIGINT" | "SIGTERM" | undefined;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+
+    function signalGroup(signal: NodeJS.Signals | 0): boolean {
+      if (child.pid === undefined) return false;
+      try {
+        process.kill(-child.pid, signal);
+        return true;
+      } catch (cause) {
+        if ((cause as NodeJS.ErrnoException).code === "ESRCH") return false;
+        error ??= `无法向子进程组发送信号：${(cause as Error).message}`;
+        return true;
+      }
+    }
+
+    function finish() {
+      clearTimeout(timeout);
+      clearTimeout(killTimer);
+      process.off("SIGINT", interrupt);
+      process.off("SIGTERM", terminate);
+      resolve({
+        stdout: stdout.text(),
+        stderr: stderr.text(),
+        exitCode: stopReason === "timeout" ? 124
+          : stopReason ? 128 + constants.signals[stopReason]
+          : exitCode,
+        timedOut: stopReason === "timeout",
+        error,
+      });
+    }
+
+    function stop(reason: NonNullable<typeof stopReason>) {
+      if (stopReason) return;
+      stopReason = reason;
+      clearTimeout(timeout);
+      signalGroup("SIGTERM");
+      killTimer = setTimeout(() => {
+        signalGroup("SIGKILL");
+        killTimer = undefined;
+        // 脱离进程组的进程可能还持有管道。终止后不再等它关闭输出。
+        child.stdout.destroy();
+        child.stderr.destroy();
+        if (closed) finish();
+      }, KILL_GRACE_MS);
+    }
+
+    const interrupt = () => stop("SIGINT");
+    const terminate = () => stop("SIGTERM");
+    const timeout = setTimeout(() => stop("timeout"), timeoutMs);
+    process.on("SIGINT", interrupt);
+    process.on("SIGTERM", terminate);
+
+    child.stdout.on("data", stdout.append);
+    child.stderr.on("data", stderr.append);
+    child.on("error", (cause) => {
+      error = `无法启动命令：${cause.message}`;
+    });
+    child.once("close", (code, signal) => {
+      closed = true;
+      exitCode = code ?? (signal ? 128 + constants.signals[signal] : 1);
+      // Shell 可能先退出，同组的派生进程仍需等待或强制终止。
+      if (killTimer && signalGroup(0)) return;
+      finish();
+    });
+  });
+}

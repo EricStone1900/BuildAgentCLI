@@ -5,6 +5,7 @@ import { loadEnvFile } from "node:process";
 import { Command, InvalidArgumentError } from "commander";
 import { printReply, runChat } from "./chat.js";
 import { createDeepSeekClient } from "./deepseek.js";
+import { DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS, execShell } from "./shell.js";
 
 type ChatOptions = {
   model?: string;
@@ -63,6 +64,26 @@ program
     }
     const client = createClientForCommand(command);
     printReply(await client.complete([{ role: "user", content: prompt }]));
+  });
+
+program
+  .command("exec <command>")
+  .description("执行 shell 命令，包含危险命令检查、超时和输出限制")
+  .helpOption("-h, --help", "显示帮助")
+  .option("-t, --timeout <ms>", "超时时间（毫秒）", (value) => {
+    const timeout = Number(value);
+    if (!/^\d+$/.test(value) || timeout < 1 || timeout > MAX_TIMEOUT_MS) {
+      throw new InvalidArgumentError(`超时时间必须是 1 到 ${MAX_TIMEOUT_MS} 之间的整数。`);
+    }
+    return timeout;
+  }, DEFAULT_TIMEOUT_MS)
+  .action(async (command: string, options: { timeout: number }) => {
+    const result = await execShell(command, options.timeout);
+    if (result.stdout) process.stdout.write(result.stdout);
+    if (result.stderr) process.stderr.write(result.stderr);
+    if (result.error) console.error(result.error);
+    if (result.timedOut) console.error(`[超时] 命令超过 ${options.timeout} 毫秒。`);
+    process.exitCode = result.exitCode;
   });
 
 program.parseAsync().catch((error: unknown) => {

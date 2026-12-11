@@ -31,3 +31,16 @@ jackcli --version
 在 `chat` 中输入 `exit` 或按 Ctrl+D 退出。对话历史保存在当前进程中，每轮会随问题一起发给 DeepSeek。回答写入 stdout，token 用量、停止原因和错误信息写入 stderr。
 
 也可以运行 `npm start -- chat`。运行 `npm run typecheck` 可单独检查类型。
+
+## 执行本地命令
+
+`jackcli exec <command>` 通过 `/bin/sh` 在当前目录执行命令，支持 macOS 和 Linux，无需配置 `DS_API_KEY`。
+
+```sh
+jackcli exec "printf 'hello\n'"
+jackcli exec --timeout 1000 "sleep 5"
+```
+
+默认超时为 30 秒，可用 `-t` 或 `--timeout` 以毫秒为单位设置。超时会终止进程组并返回退出码 `124`。stdout 和 stderr 各最多保留 1 MiB，超出时会标记截断。
+
+危险命令检查在启动进程前运行，用于拦截常见的危险写法。命令仍以当前用户的权限执行，请只传入你信任的命令。
