@@ -66,10 +66,14 @@ export function formatMessage(message: AgentMessage): string {
   }
 
   return message.content.map(({ content, tool_use_id, is_error }) => {
-    const preview = content.length > TOOL_PREVIEW_LIMIT ? `${textPrefix(content, TOOL_PREVIEW_LIMIT)}…` : content;
     const label = is_error ? "工具错误" : "工具结果";
-    return `[${time}] ${label} › ${tool_use_id} · ${preview || "（无输出）"}`;
+    return `[${time}] ${label} › ${tool_use_id} · ${previewToolResult(content)}`;
   }).join("\n");
+}
+
+export function previewToolResult(content: string): string {
+  if (content.length > TOOL_PREVIEW_LIMIT) return `${textPrefix(content, TOOL_PREVIEW_LIMIT)}…`;
+  return content || "（无输出）";
 }
 
 export function formatConversationStats(messages: AgentMessage[]): string {

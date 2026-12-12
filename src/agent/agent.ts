@@ -4,13 +4,14 @@ import { DEFAULT_CONFIG } from "../config.js";
 import { formatHistory } from "../history.js";
 import {
   formatConversationStats,
-  formatMessage,
+  previewToolResult,
   limitToolResults,
   toApiMessages,
   type AgentMessage,
 } from "./messages.js";
 import type { ToolRegistry } from "./tool-registry.js";
 import type { ToolContext } from "./tool.js";
+import type { OnOutput } from "./output.js";
 
 export class Agent {
   private readonly history: AgentMessage[] = [];
@@ -27,7 +28,7 @@ export class Agent {
     return formatHistory(this.history);
   }
 
-  async run(prompt: string, signal?: AbortSignal): Promise<string> {
+  async run(prompt: string, signal?: AbortSignal, onOutput?: OnOutput): Promise<string> {
     if (this.running) throw new Error("Agent 正在处理另一项任务。");
     this.running = true;
     const start = this.history.length;
@@ -41,7 +42,10 @@ export class Agent {
       while (turns < this.maxTurns) {
         signal?.throwIfAborted();
         turns++;
-        const response = await this.client.completeMessage(toApiMessages(this.history), signal, tools);
+        const response = await this.client.completeMessage(toApiMessages(this.history), signal, tools, {
+          onUsage: (cost) => onOutput?.({ type: "usage", content: cost.summary() }),
+          onRetry: (content) => onOutput?.({ type: "retry", content }),
+        });
         const { content, stop_reason: stopReason } = response;
         this.history.push({
           type: "assistant",
@@ -65,16 +69,30 @@ export class Agent {
           if (stopReason === "tool_use") throw new Error("DeepSeek 请求调用工具，但未返回工具调用内容。");
           const reply = toChatReply(response).text;
           completed = true;
+          onOutput?.({ type: "assistant", content: reply });
           return reply;
         }
 
         // 最后一轮若仍请求工具，下一轮已无法把结果发给模型。
         if (turns === this.maxTurns) break;
 
+        for (const block of content) {
+          if (block.type === "text" && block.text) {
+            onOutput?.({ type: "assistant", content: block.text });
+          }
+        }
         const toolResults = [];
         for (const call of toolCalls) {
           signal?.throwIfAborted();
-          toolResults.push(await this.toolRegistry.execute(call, toolContext));
+          onOutput?.({ type: "tool_call", name: call.name, input: call.input });
+          const result = await this.toolRegistry.execute(call, toolContext);
+          toolResults.push(result);
+          onOutput?.({
+            type: "tool_result",
+            name: call.name,
+            content: previewToolResult(result.content),
+            isError: result.is_error === true,
+          });
         }
         signal?.throwIfAborted();
 
@@ -94,11 +112,8 @@ export class Agent {
       if (!completed) this.history.length = start;
       this.running = false;
 
-      for (const message of currentRun) {
-        const formatted = formatMessage(message);
-        if (formatted) console.error(formatted);
-      }
-      console.error(stats);
+      onOutput?.({ type: "transcript", messages: currentRun });
+      onOutput?.({ type: "stats", content: stats });
     }
   }
 }

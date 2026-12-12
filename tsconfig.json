@@ -5,8 +5,9 @@
     "rootDir": "src",
     "outDir": "dist",
     "types": ["node"],
+    "jsx": "react-jsx",
     "strict": true,
     "noEmitOnError": true
   },
-  "include": ["src/**/*.ts"]
+  "include": ["src/**/*.ts", "src/**/*.tsx"]
 }

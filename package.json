@@ -5,7 +5,8 @@
   "description": "A TypeScript CLI for a terminal-based coding agent",
   "type": "module",
   "files": [
-    "dist/cli.mjs"
+    "dist/cli.mjs",
+    "dist/chunks/render.mjs"
   ],
   "bin": {
     "build-agent": "dist/cli.mjs",
@@ -15,7 +16,7 @@
     "node": ">=24"
   },
   "scripts": {
-    "build": "esbuild src/cli.ts --bundle --platform=node --target=node24 --format=esm --packages=external --outfile=dist/cli.mjs",
+    "build": "esbuild src/cli.ts --bundle --splitting --platform=node --target=node24 --format=esm --packages=external --outdir=dist --out-extension:.js=.mjs --chunk-names=chunks/[name]",
     "start": "node dist/cli.mjs",
     "prepack": "npm run build",
     "test": "npm run build && node --test test/*.test.mjs",
@@ -23,11 +24,14 @@
   },
   "devDependencies": {
     "@types/node": "^24.19.5",
+    "@types/react": "^18.3.32",
     "esbuild": "^0.25.5",
     "typescript": "^5.8.3"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.20.0",
-    "commander": "^13.1.0"
+    "commander": "^13.1.0",
+    "ink": "^5.2.1",
+    "react": "^18.3.1"
   }
 }

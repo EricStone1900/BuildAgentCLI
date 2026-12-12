@@ -408,6 +408,33 @@ test("file_edit preserves an external change detected before replacement", async
   assert.deepEqual(readdirSync(cwd), ["target"]);
 });
 
+test("the Agent reports tool progress before each next step without a terminal", async () => {
+  const events = [];
+  const tool = buildTool({
+    name: "custom_tool",
+    schema,
+    async call() {
+      assert.equal(events.at(-1)?.type, "tool_call");
+      return "工具输出";
+    },
+  });
+  const agent = new Agent({
+    async completeMessage(messages) {
+      if (messages.length === 1) {
+        return { ...answer, stop_reason: "tool_use", content: [makeCall(tool.name)] };
+      }
+      assert.deepEqual(events.at(-1), {
+        type: "tool_result", name: tool.name, content: "工具输出", isError: false,
+      });
+      return answer;
+    },
+  }, new ToolRegistry([tool]), tmpdir());
+
+  assert.equal(await agent.run("执行", undefined, (event) => events.push(event)), "完成");
+  assert.deepEqual(events.map(({ type }) => type), ["tool_call", "tool_result", "assistant", "transcript", "stats"]);
+  assert.deepEqual(events[2], { type: "assistant", content: "完成" });
+});
+
 test("cancelling inside a tool rolls back the turn and the next run uses its own signal", async () => {
   const first = new AbortController();
   const second = new AbortController();

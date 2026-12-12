@@ -26,9 +26,10 @@ export async function runConversation(
   describeHistory: () => string,
   describeConfig: () => string,
   describeCost: () => string,
+  describeTools?: () => string,
 ) {
   const interactive = Boolean(stdin.isTTY && stderr.isTTY);
-  const lines = createInterface({ input: stdin, output: stderr, terminal: interactive, prompt: "你: " });
+  const lines = createInterface({ input: stdin, output: stderr, terminal: interactive, prompt: "用户>: " });
   const controller = new AbortController();
 
   const interrupt = () => {
@@ -41,7 +42,8 @@ export async function runConversation(
 
   try {
     if (interactive) {
-      console.error("输入 /history 查看消息结构，/config 查看配置，/cost 查看会话成本，输入 exit 或按 Ctrl+D 退出。");
+      const toolsHint = describeTools ? "，/tools 查看可用工具" : "";
+      console.error(`输入 /history 查看消息结构，/config 查看配置，/cost 查看会话成本${toolsHint}，输入 exit 或按 Ctrl+D 退出。`);
       lines.prompt();
     }
 
@@ -55,6 +57,8 @@ export async function runConversation(
         console.error(describeConfig());
       } else if (prompt === "/cost") {
         console.error(describeCost());
+      } else if (prompt === "/tools" && describeTools) {
+        console.error(describeTools());
       } else if (prompt) {
         try {
           await onPrompt(prompt, controller.signal);

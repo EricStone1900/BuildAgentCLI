@@ -8,6 +8,7 @@ import { printReply, runChat, runConversation } from "./chat.js";
 import { createDeepSeekClient } from "./deepseek.js";
 import { formatConfig, loadConfig } from "./config.js";
 import { execShell } from "./shell.js";
+import { runPlainAgent, writeDiagnostic } from "./ui/plain-output.js";
 
 type ChatOptions = {
   model?: string;
@@ -23,7 +24,10 @@ function configForCommand(command: Command) {
 }
 
 function createClient(config: ReturnType<typeof loadConfig>) {
-  return createDeepSeekClient({ ...config.values, apiKey: config.apiKey }, (cost) => console.error(cost.summary()));
+  return createDeepSeekClient({ ...config.values, apiKey: config.apiKey }, {
+    onUsage: (cost) => writeDiagnostic(cost.summary()),
+    onRetry: writeDiagnostic,
+  });
 }
 
 const require = createRequire(import.meta.url);
@@ -76,25 +80,41 @@ program
     if (words.length > 0 && !prompt) throw new Error('请提供任务，例如 jackcli agent "当前工作目录是什么？"。');
 
     const config = configForCommand(command);
-    const client = createClient(config);
+    const client = createDeepSeekClient({ ...config.values, apiKey: config.apiKey });
     const registry = createToolRegistry(config.values, { readOnly });
     const agent = new Agent(client, registry, process.cwd(), config.values.maxTurns);
     if (!prompt) {
-      await runConversation(async (input, signal) => {
-        console.log(await agent.run(input, signal));
-      }, () => agent.describeHistory(), () => formatConfig(config), () => client.cost.describe(), () => {
-        const tools = registry.getAll();
-        return [
-          `[可用工具 · ${tools.length} 个]`,
-          ...tools.map(({ name, isReadOnly, schema }) => `${name} [${isReadOnly ? "只读" : "可写"}] ${schema.description}`),
-        ].join("\n");
-      });
+      const tools = registry.getAll();
+      const describeHistory = () => agent.describeHistory();
+      const describeConfig = () => formatConfig(config);
+      const describeCost = () => client.cost.describe();
+      const describeTools = () => [
+        `[可用工具 · ${tools.length} 个]`,
+        ...tools.map(({ name, isReadOnly, schema }) => `${name} [${isReadOnly ? "只读" : "可写"}] ${schema.description}`),
+      ].join("\n");
+
+      if (process.stdin.isTTY && process.stdout.isTTY && process.stderr.isTTY) {
+        const { renderAgent } = await import("./ui/render.js");
+        await renderAgent({
+          agent,
+          version,
+          toolCount: tools.length,
+          commands: new Map([
+            ["/history", describeHistory],
+            ["/config", describeConfig],
+            ["/cost", describeCost],
+            ["/tools", describeTools],
+          ]),
+        });
+        return;
+      }
+
+      await runConversation((input, signal) => runPlainAgent(agent, input, signal),
+        describeHistory, describeConfig, describeCost, describeTools);
       return;
     }
 
-    await runUntilInterrupted("Agent 已中断。", async (signal) => {
-      console.log(await agent.run(prompt, signal));
-    });
+    await runUntilInterrupted("Agent 已中断。", (signal) => runPlainAgent(agent, prompt, signal));
   });
 
 async function runUntilInterrupted(message: string, run: (signal: AbortSignal) => Promise<void>) {

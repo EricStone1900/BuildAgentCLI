@@ -19,7 +19,10 @@ syncBuiltinESMExports();
 const responses = JSON.parse(process.env.MOCK_DEEPSEEK_RESPONSES);
 let requestCount = 0;
 
-globalThis.fetch = async (_url, { body, signal }) => {
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (url, options) => {
+  if (!String(url).startsWith("https://api.deepseek.com/")) return realFetch(url, options);
+  const { body, signal } = options;
   console.error(`[mock request] ${body}`);
   const response = responses[requestCount++];
   if (response === "interrupt") {

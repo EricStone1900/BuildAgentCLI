@@ -23,7 +23,11 @@ function retryAfterMs(error: unknown): number | undefined {
   if (Number.isFinite(time)) return Math.max(0, time - Date.now());
 }
 
-export async function withRetry<T>(request: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+export async function withRetry<T>(
+  request: () => Promise<T>,
+  signal?: AbortSignal,
+  onRetry?: (message: string) => void,
+): Promise<T> {
   for (let retries = 0; ; retries++) {
     signal?.throwIfAborted();
     try {
@@ -35,12 +39,12 @@ export async function withRetry<T>(request: () => Promise<T>, signal?: AbortSign
 
       const serverDelay = retryAfterMs(error);
       if (serverDelay !== undefined && serverDelay > MAX_DELAY_MS) {
-        console.error(`[重试] ${reason}，服务端要求等待超过 30 秒，请稍后重试。`);
+        onRetry?.(`[重试] ${reason}，服务端要求等待超过 30 秒，请稍后重试。`);
         throw error;
       }
 
       const delayMs = serverDelay ?? (1000 * 2 ** retries + Math.floor(Math.random() * 1000));
-      console.error(`[重试] ${reason}，第 ${retries + 1}/${MAX_RETRIES} 次重试，等待 ${delayMs}ms。`);
+      onRetry?.(`[重试] ${reason}，第 ${retries + 1}/${MAX_RETRIES} 次重试，等待 ${delayMs}ms。`);
       await delay(delayMs, undefined, { signal });
     }
   }
