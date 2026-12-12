@@ -1,7 +1,6 @@
-import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, join } from "node:path";
 import { parseEnv } from "node:util";
+import { startPrefetch } from "./prefetch.js";
+import { profileCheckpoint } from "./perf.js";
 
 export type AppConfig = {
   model: string;
@@ -63,16 +62,8 @@ const fields: { [Key in keyof AppConfig]: { env: string; flag: string; parse: (v
 
 const configKeys = Object.keys(fields) as (keyof AppConfig)[];
 
-function readOptionalFile(path: string): string | undefined {
-  try {
-    return readFileSync(path, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-    throw new Error(`无法读取配置文件 ${path}：${(error as Error).message}`, { cause: error });
-  }
-}
-
-export function loadConfig(overrides: Partial<Record<keyof AppConfig, string>> = {}): ResolvedConfig {
+export async function loadConfig(overrides: Partial<Record<keyof AppConfig, string>> = {}): Promise<ResolvedConfig> {
+  const { globalPath, envPath, reads: [global, project, envFile] } = await startPrefetch();
   const values = { ...DEFAULT_CONFIG };
   const sources = Object.fromEntries(configKeys.map((key) => [key, "默认值"])) as ResolvedConfig["sources"];
 
@@ -105,23 +96,12 @@ export function loadConfig(overrides: Partial<Record<keyof AppConfig, string>> =
     }
   }
 
-  const globalPath = join(homedir(), ".jackcli", "config.json");
-  const globalConfig = readOptionalFile(globalPath);
-  if (globalConfig !== undefined) applyJson(globalConfig, globalPath);
-
-  const cwd = process.cwd();
-  for (let dir = cwd; ; dir = dirname(dir)) {
-    const projectPath = join(dir, ".jackcli.json");
-    const projectConfig = readOptionalFile(projectPath);
-    if (projectConfig !== undefined) {
-      applyJson(projectConfig, projectPath);
-      break;
-    }
-    if (dirname(dir) === dir) break;
-  }
-
-  const envPath = join(cwd, ".env");
-  const dotenv = parseEnv(readOptionalFile(envPath) ?? "");
+  if (global.status === "rejected") throw global.reason;
+  if (global.value !== undefined) applyJson(global.value, globalPath);
+  if (project.status === "rejected") throw project.reason;
+  if (project.value) applyJson(project.value.raw, project.value.path);
+  if (envFile.status === "rejected") throw envFile.reason;
+  const dotenv = parseEnv(envFile.value ?? "");
   for (const key of configKeys) {
     const { env, flag } = fields[key];
     const exported = process.env[env];
@@ -132,6 +112,7 @@ export function loadConfig(overrides: Partial<Record<keyof AppConfig, string>> =
   }
 
   const apiKey = (process.env.DS_API_KEY ?? dotenv.DS_API_KEY)?.trim();
+  profileCheckpoint("config_resolved");
   return { values, sources, apiKey };
 }
 

@@ -130,24 +130,25 @@ test("agent executes bash in the project directory with the configured shell lim
     ["invalid", { command: "pwd", timeout: 500 }],
     ["failed", { command: "printf bad >&2; exit 7" }],
     ["timeout", { command: "sleep 2" }],
-  ].map(([id, input]) => ({ type: "tool_use", id, name: "bash", input }));
-  const result = run(["agent", "检查"], {
-    variables: { DS_API_KEY: "test-key" },
-    responses: [
-      { stop_reason: "tool_use", content: calls },
-      { stop_reason: "end_turn", content: [{ type: "text", text: "完成" }] },
-    ],
+  ];
+  const [success, dangerous, invalid, failed, timeout] = calls.map(([id, input]) => {
+    const result = run(["agent", "检查"], {
+      variables: { DS_API_KEY: "test-key" },
+      responses: [
+        { stop_reason: "tool_use", content: [{ type: "tool_use", id, name: "bash", input }] },
+        { stop_reason: "end_turn", content: [{ type: "text", text: "完成" }] },
+      ],
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const requests = [...result.stderr.matchAll(/^\[mock request\] (.+)$/gm)].map(([, body]) => JSON.parse(body));
+    assert.equal(requests.length, 2);
+    const bash = requests[0].tools.find(({ name }) => name === "bash");
+    assert.deepEqual(bash.input_schema.required, ["command"]);
+    assert.equal(bash.input_schema.additionalProperties, false);
+    const [output] = requests[1].messages.at(-1).content;
+    assert.equal(output.tool_use_id, id);
+    return output;
   });
-
-  assert.equal(result.status, 0, result.stderr);
-  const requests = [...result.stderr.matchAll(/^\[mock request\] (.+)$/gm)].map(([, body]) => JSON.parse(body));
-  assert.equal(requests.length, 2);
-  const bash = requests[0].tools.find(({ name }) => name === "bash");
-  assert.deepEqual(bash.input_schema.required, ["command"]);
-  assert.equal(bash.input_schema.additionalProperties, false);
-
-  const [success, dangerous, invalid, failed, timeout] = requests[1].messages.at(-1).content;
-  assert.equal(success.tool_use_id, "success");
   assert.equal(success.is_error, undefined);
   assert.match(success.content, /^exit code: 0\nstdout:\nabc\n\[输出已截断\]\n\nstderr:\nuvw\n\[输出已截断\]/);
   for (const output of [dangerous, invalid, failed, timeout]) assert.equal(output.is_error, true);

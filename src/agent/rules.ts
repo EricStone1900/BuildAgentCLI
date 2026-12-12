@@ -1,4 +1,5 @@
-import { readFileSync, statSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
+import { readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
@@ -12,19 +13,28 @@ export interface RuleFile {
 
 const labels: Record<RuleLevel, string> = { global: "Global", project: "Project", local: "Local" };
 
-export function findProjectRoot(cwd: string): string {
+async function statIfPresent(path: string) {
+  try {
+    return await stat(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+}
+
+export async function findProjectRoot(cwd: string): Promise<string> {
   const start = resolve(cwd);
   for (let dir = start; ; dir = dirname(dir)) {
-    const git = statSync(join(dir, ".git"), { throwIfNoEntry: false });
+    const git = await statIfPresent(join(dir, ".git"));
     if (git?.isDirectory() || git?.isFile() ||
-        statSync(join(dir, "package.json"), { throwIfNoEntry: false })?.isFile()) return dir;
+        (await statIfPresent(join(dir, "package.json")))?.isFile()) return dir;
     if (dirname(dir) === dir) return start;
   }
 }
 
-export function loadRules(cwd: string, home = homedir()): RuleFile[] {
+export async function loadRules(cwd: string, home = homedir()): Promise<RuleFile[]> {
   const current = resolve(cwd);
-  const root = findProjectRoot(current);
+  const root = await findProjectRoot(current);
   const globalPath = resolve(home, ".jackcli", "RULES.md");
   const projectPath = join(root, "RULES.md");
   const localPath = join(current, "RULES.md");
@@ -33,17 +43,16 @@ export function loadRules(cwd: string, home = homedir()): RuleFile[] {
   sources.push(["project", projectPath]);
   if (current !== root) sources.push(["local", localPath]);
 
-  const rules: RuleFile[] = [];
-  for (const [level, path] of sources) {
+  const rules = await Promise.all(sources.map(async ([level, path]): Promise<RuleFile | undefined> => {
     try {
-      if (!statSync(path, { throwIfNoEntry: false })?.isFile()) continue;
-      const content = readFileSync(path, "utf8").trim();
-      if (content) rules.push({ level, path, content });
+      if (!(await stat(path)).isFile()) return;
+      const content = (await readFile(path, "utf8")).trim();
+      if (content) return { level, path, content };
     } catch {
       // Optional rules may be unavailable, for example due to permissions.
     }
-  }
-  return rules;
+  }));
+  return rules.filter((rule) => rule !== undefined);
 }
 
 export function rulesToPromptSection(rules: readonly RuleFile[]): string | null {

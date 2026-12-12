@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { messageEvents } from "./fixtures/sse.mjs";
 
 const cli = fileURLToPath(new URL("../dist/cli.mjs", import.meta.url));
 const cwd = realpathSync(fileURLToPath(new URL(".", import.meta.url)));
@@ -13,6 +14,59 @@ const prompt = "当前工作目录是什么？";
 const textBlock = (text) => ({ type: "text", text });
 const answer = (text) => ({ stop_reason: "end_turn", content: [textBlock(text)] });
 const toolUse = (id, name = "get_working_directory", input = {}) => ({ type: "tool_use", id, name, input });
+
+function streamedAnswer() {
+  return messageEvents({
+    ...answer("你好"),
+    id: "msg_stream",
+    type: "message",
+    role: "assistant",
+    usage: { input_tokens: 5, cache_read_input_tokens: 3, output_tokens: 7 },
+  });
+}
+
+test("Agent streams text blocks and settles cumulative usage once", () => {
+  const [start, block, delta, stop, usage, done] = streamedAnswer();
+  const result = runCLI([{ events: [
+    start, block, { ...delta, delta: { type: "text_delta", text: "你" } },
+    { ...delta, delta: { type: "text_delta", text: "好" } }, stop,
+    { ...usage, usage: { output_tokens: 3 } },
+    { ...block, index: 1, content_block: { type: "text", text: "世界" } },
+    { ...stop, index: 1 }, usage, done,
+  ] }], ["agent"], {}, "开始\n/cost\nexit\n");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.requests[0].stream, true);
+  assert.equal(result.stdout, "你好\n世界\n");
+  assert.match(result.stderr, /已返回用量的 API 请求 1 次/);
+  assert.match(result.stderr, /会话累计 · 输入 8 tokens \| 输出 7 tokens/);
+});
+
+test("a stream without message_stop falls back once and retains reported usage", () => {
+  const result = runCLI([{ events: streamedAnswer().slice(0, -1) }, answer("继续")],
+    ["agent"], {}, "开始\n/cost\nexit\n");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "继续\n");
+  assert.equal(result.requests.length, 2);
+  assert.deepEqual(result.requests[1].messages, result.requests[0].messages);
+  assert.ok(!result.requests[1].stream);
+  assert.deepEqual(result.requests[1].thinking, result.requests[0].thinking);
+  assert.match(result.stderr, /流式响应提前结束/);
+  assert.match(result.stderr, /会话累计 · 输入 16 tokens \| 输出 9 tokens/);
+});
+
+test("a terminal SSE error can update usage without finalizing the response", () => {
+  const events = streamedAnswer().slice(0, -2);
+  events.push({
+    type: "error",
+    error: { type: "api_error", message: "generation failed" },
+    usage: { output_tokens: 4 },
+  });
+  const result = runCLI([{ events }, { status: 401 }]);
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal(result.stdout, "");
+  assert.equal(result.requests.length, 2);
+  assert.match(result.stderr, /会话累计 · 输入 8 tokens \| 输出 4 tokens/);
+});
 
 function runCLI(responses, args = ["agent", prompt], mockEnv = {}, input, workdir = cwd) {
   const result = spawnSync(process.execPath, ["--import", mock.href, cli, ...args], {
@@ -38,14 +92,48 @@ test("interactive /tools lists the tools advertised to the model in each mode", 
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.requests.length, 1);
     assert.deepEqual(result.requests[0].messages, [{ role: "user", content: "检查" }]);
-    const listed = [...result.stderr.matchAll(/^([a-z_]+) \[(只读|可写)\] (.+)$/gm)];
+    const listed = [...result.stderr.matchAll(/^([a-z_]+) \[(只读|可写)\] \[(并行|串行)\] (.+)$/gm)];
     assert.match(result.stderr, new RegExp(`可用工具 · ${readOnly ? 4 : 7} 个`));
     assert.deepEqual(
-      listed.map(([, name, , description]) => ({ name, description })),
+      listed.map(([, name, , , description]) => ({ name, description })),
       result.requests[0].tools.map(({ name, description }) => ({ name, description })),
     );
     assert.equal(listed.filter(([, , access]) => access === "可写").length, readOnly ? 0 : 3);
+    assert.deepEqual(listed.filter(([, , , mode]) => mode === "并行").map(([, name]) => name),
+      ["get_working_directory", "glob", "grep", "read_file"]);
   }
+});
+
+test("Bash failure cancels queued writes, pairs every ID, and allows a new tool round", (t) => {
+  const workdir = realpathSync(mkdtempSync(join(tmpdir(), "jackcli-sibling-abort-")));
+  t.after(() => rmSync(workdir, { recursive: true, force: true }));
+  const calls = [
+    toolUse("before"),
+    toolUse("failed", "bash", { command: "exit 7" }),
+    toolUse("write", "file_write", { path: "cancelled.txt", content: "unexpected" }),
+    toolUse("after"),
+  ];
+  const result = runCLI([
+    { stop_reason: "tool_use", content: calls },
+    { stop_reason: "tool_use", content: [toolUse("next")] },
+    answer("完成"),
+  ], ["agent", prompt], {}, undefined, workdir);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.requests.length, 3);
+  assert.equal(result.stdout, "完成\n");
+  const results = result.requests[1].messages.at(-1).content;
+  assert.deepEqual(results.map(({ tool_use_id, is_error }) => [tool_use_id, is_error]), [
+    ["before", undefined], ["failed", true], ["write", true], ["after", true],
+  ]);
+  assert.equal(results[0].content, workdir);
+  assert.match(results[1].content, /exit code: 7/);
+  assert.match(results[2].content, /已取消.*同轮 Bash/);
+  assert.equal(results[3].content, results[2].content);
+  assert.match(result.stderr, /已取消剩余 2 个工具/);
+  assert.deepEqual(readdirSync(workdir), []);
+  assert.deepEqual(result.requests[2].messages.at(-1).content, [
+    { type: "tool_result", tool_use_id: "next", content: workdir },
+  ]);
 });
 
 test("one-shot read-only agent rejects write and Bash requests before they reach the tools", (t) => {
@@ -492,4 +580,35 @@ test("ask continues to send a single request without tools", () => {
   assert.equal(result.stdout, "你好\n");
   assert.equal(result.requests.length, 1);
   assert.equal(result.requests[0].tools, undefined);
+});
+
+test("Agent preserves thinking and signatures across a tool turn and supports --no-thinking", () => {
+  const thinking = { type: "thinking", thinking: "模拟思考文本", signature: "mock-signature" };
+  const content = [thinking, toolUse("cwd")];
+  const result = runCLI([{ content, stop_reason: "tool_use" }, answer("完成")]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.requests[0].thinking.type, "enabled");
+  assert.equal(result.requests[0].max_tokens, 16384);
+  assert.deepEqual(result.requests[1].messages[1].content, content);
+  assert.equal(result.stdout, "完成\n");
+  assert.doesNotMatch(result.stderr, /模拟思考文本|mock-signature/);
+  const disabled = runCLI([answer("完成")], ["agent", "--no-thinking", prompt]);
+  assert.equal(disabled.requests[0].thinking.type, "disabled");
+  assert.equal(disabled.requests[0].max_tokens, 1024);
+});
+
+test("malformed tool JSON triggers one fallback and executes only the confirmed tool", () => {
+  const events = messageEvents({
+    ...answer(""), role: "assistant", usage: { input_tokens: 2, output_tokens: 3 },
+    content: [toolUse("discarded")], stop_reason: "tool_use",
+  });
+  events.splice(2, 2, { type: "content_block_delta", index: 0,
+    delta: { type: "input_json_delta", partial_json: '{"path":"unfinished' } });
+  const result = runCLI([{ events }, { stop_reason: "tool_use", content: [toolUse("confirmed")] }, answer("成功")]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.requests.map((r) => Boolean(r.stream)), [true, false, true]);
+  assert.equal(result.stdout, "成功\n");
+  assert.doesNotMatch(result.stderr, /discarded/);
+  assert.equal(result.requests[2].messages.at(-1).content[0].tool_use_id, "confirmed");
+  assert.match(result.stderr, /会话累计 · 输入 18 tokens \| 输出 7 tokens/);
 });

@@ -5,13 +5,14 @@ import { registerHooks, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { Worker } from "node:worker_threads";
 import { transformSync } from "esbuild";
+import { messageEvents, sse } from "./fixtures/sse.mjs";
 
 // Source imports use the emitted .js paths. Resolve them to TypeScript in this test.
 const sourceUrl = new URL("../src/", import.meta.url).href;
-const hooks = registerHooks({
+registerHooks({
   resolve(specifier, context, nextResolve) {
     if (context.parentURL?.startsWith(sourceUrl) && specifier.startsWith(".") && specifier.endsWith(".js")) {
       return nextResolve(specifier.slice(0, -3) + ".ts", context);
@@ -34,7 +35,8 @@ const [{ Agent }, { ToolRegistry }, { buildTool }, { createToolRegistry }, { cre
   import("../src/deepseek.ts"),
   import("../src/config.ts"),
 ]);
-hooks.deregister();
+const { StreamingToolExecutor } = await import("../src/agent/tool-executor.ts");
+// Keep the TypeScript resolver active for transport imports during tests.
 
 const answer = {
   stop_reason: "end_turn",
@@ -135,9 +137,9 @@ test("agent advertises and calls an injected tool once even when the next model 
   const tool = buildTool({ name: "custom_tool", schema, call });
   const requests = [];
   const responses = [
-    Response.json({ ...answer, stop_reason: "tool_use", content: [makeCall(tool.name)] }),
+    sse(messageEvents({ ...answer, stop_reason: "tool_use", content: [makeCall(tool.name)] })),
     Response.json({ error: { message: "unavailable" } }, { status: 503, headers: { "retry-after": "0" } }),
-    Response.json(answer),
+    sse(messageEvents(answer)),
   ];
   t.mock.method(globalThis, "fetch", async (_url, { body }) => {
     requests.push(JSON.parse(body));
@@ -148,7 +150,13 @@ test("agent advertises and calls an injected tool once even when the next model 
   const agent = new Agent(client, new ToolRegistry([tool]), cwd);
   assert.equal(await agent.run("检查", controller.signal), "完成");
   assert.equal(call.mock.callCount(), 1);
-  assert.deepEqual(call.mock.calls[0].arguments, [{}, { cwd, abortSignal: controller.signal }]);
+  const [input, context] = call.mock.calls[0].arguments;
+  assert.deepEqual(input, {});
+  assert.equal(context.cwd, cwd);
+  assert.equal(context.abortSignal.aborted, false);
+  const reason = new Error("parent cancellation");
+  controller.abort(reason);
+  assert.equal(context.abortSignal.reason, reason);
   assert.deepEqual(requests[0].tools, [{ name: tool.name, ...schema }]);
   assert.deepEqual(requests[1], requests[2]);
   assert.deepEqual(requests[2].messages.at(-1), {
@@ -177,7 +185,7 @@ test("tool registry rejects duplicate names", () => {
   assert.throws(() => new ToolRegistry([writable, writable], { readOnly: true }), /工具重复注册：bash/);
 });
 
-test("registry preserves registration order and sorts API declarations by name", () => {
+test("registry preserves registration order and sorts API declarations by name", async () => {
   const readOnlyNames = ["get_working_directory", "read_file", "glob", "grep"];
   const writableNames = ["bash", "file_write", "file_edit"];
   const names = (tools) => tools.map(({ name }) => name);
@@ -192,8 +200,8 @@ test("registry preserves registration order and sorts API declarations by name",
   assert.deepEqual(names(restricted.toApiTools()), [...readOnlyNames].sort());
   const reversed = new ToolRegistry(full.getAll().reverse());
   assert.deepEqual(reversed.toApiTools(), full.toApiTools());
-  assert.deepEqual(new Agent({}, reversed, "/workspace").getSystemPrompt().sections[1],
-    new Agent({}, full, "/workspace").getSystemPrompt().sections[1]);
+  assert.deepEqual((await new Agent({}, reversed, "/workspace").getSystemPrompt()).sections[1],
+    (await new Agent({}, full, "/workspace").getSystemPrompt()).sections[1]);
   assert.equal(restricted.get("file_edit"), undefined);
   assert.equal(restricted.get("grep"), full.get("grep"));
 
@@ -423,20 +431,21 @@ test("the Agent reports tool progress before each next step without a terminal",
     },
   });
   const agent = new Agent({
-    async completeMessage(messages) {
+    async streamMessage(messages) {
       if (messages.length === 1) {
         return { ...answer, stop_reason: "tool_use", content: [makeCall(tool.name)] };
       }
-      assert.deepEqual(events.at(-1), {
-        type: "tool_result", name: tool.name, content: "工具输出", isError: false,
+      assert.deepEqual(events.at(-2), {
+        type: "tool_result", toolUseId: "call_1", name: tool.name, content: "工具输出", isError: false,
       });
       return answer;
     },
   }, new ToolRegistry([tool]), tmpdir());
 
   assert.equal(await agent.run("执行", undefined, (event) => events.push(event)), "完成");
-  assert.deepEqual(events.map(({ type }) => type), ["tool_call", "tool_result", "assistant", "transcript", "stats"]);
-  assert.deepEqual(events[2], { type: "assistant", content: "完成" });
+  assert.deepEqual(events.map(({ type }) => type), ["stream_start", "text_done", "tool_call", "tool_result",
+    "stream_start", "text_done", "transcript", "stats"]);
+  assert.deepEqual(events[5], { type: "text_done", content: "完成" });
 });
 
 test("cancelling inside a tool rolls back the turn and the next run uses its own signal", async () => {
@@ -449,13 +458,13 @@ test("cancelling inside a tool rolls back the turn and the next run uses its own
     schema,
     async call(_input, { abortSignal }) {
       signals.push(abortSignal);
-      if (abortSignal === first.signal) first.abort(reason);
+      if (signals.length === 1) first.abort(reason);
       return "ok";
     },
   });
   const requests = [];
   const agent = new Agent({
-    async completeMessage(messages) {
+    async streamMessage(messages) {
       requests.push(messages);
       if (messages.at(-1).role === "user" && typeof messages.at(-1).content === "string") {
         return { ...answer, stop_reason: "tool_use", content: [makeCall(tool.name)] };
@@ -466,7 +475,8 @@ test("cancelling inside a tool rolls back the turn and the next run uses its own
 
   await assert.rejects(agent.run("取消", first.signal), (error) => error === reason);
   assert.equal(await agent.run("继续", second.signal), "完成");
-  assert.deepEqual(signals, [first.signal, second.signal]);
+  assert.equal(signals[0].reason, reason);
+  assert.equal(signals[1].aborted, false);
   assert.equal(requests.length, 3);
   assert.deepEqual(requests[1], [{ role: "user", content: "继续" }]);
 });
@@ -485,7 +495,7 @@ test("cancelling bash terminates its child process and rolls back the Agent turn
   const reason = new Error("bash cancelled");
   const requests = [];
   const agent = new Agent({
-    async completeMessage(messages) {
+    async streamMessage(messages) {
       requests.push(messages);
       if (requests.length > 1) return answer;
       return {
@@ -509,4 +519,202 @@ test("cancelling bash terminates its child process and rolls back the Agent turn
   assert.equal(requests.length, 1);
   assert.equal(await agent.run("继续"), "完成");
   assert.deepEqual(requests[1], [{ role: "user", content: "继续" }]);
+});
+
+test("watchdog aborts a stalled stream before or after the first chunk and falls back once", async (t) => {
+  const requests = [];
+  const chunks = [];
+  let aborted = 0;
+  t.mock.method(globalThis, "fetch", async (_, { body, signal }) => {
+    const request = JSON.parse(body);
+    requests.push(Boolean(request.stream));
+    if (!request.stream) return Response.json(answer);
+    const events = messageEvents({ ...answer, role: "assistant" });
+    const prefix = requests.length === 1 ? [] : events.slice(0, 3);
+    const bytes = await sse(prefix).arrayBuffer();
+    return new Response(new ReadableStream({
+      start(controller) {
+        if (bytes.byteLength) controller.enqueue(new Uint8Array(bytes));
+        signal.addEventListener("abort", () => {
+          aborted++;
+          controller.error(signal.reason);
+        }, { once: true });
+      },
+    }), { headers: { "content-type": "text/event-stream" } });
+  });
+  const client = createDeepSeekClient({ model: "deepseek-flash", apiKey: "test", streamTimeoutMs: 80 });
+  for (let i = 0; i < 2; i++) {
+    const response = await client.streamMessage([], undefined, [], {
+      onEvent: (event) => chunks.push(event.type),
+      onText: (text) => chunks.push(text),
+    });
+    assert.equal(response.content[0].text, "完成");
+  }
+  assert.deepEqual(requests, [true, false, true, false]);
+  assert.deepEqual(chunks, ["fallback", "完成", "fallback"]);
+  assert.equal(aborted, 2);
+  assert.match(client.cost.describe(), /已返回用量的 API 请求 3 次/);
+});
+
+test("stream events keep thinking, text and multiple tool inputs distinct", async (t) => {
+  const content = [
+    { type: "thinking", thinking: "示例", signature: "sig" },
+    { type: "text", text: "检查" },
+    makeCall("custom_tool", { path: '示例"📄' }),
+    { ...makeCall("other_tool", { pattern: "*.ts" }), id: "call_2" },
+  ];
+  t.mock.method(globalThis, "fetch", async () =>
+    sse(messageEvents({ ...answer, role: "assistant", content, stop_reason: "tool_use" })));
+  const client = createDeepSeekClient({ model: "deepseek-flash", apiKey: "test" });
+  const events = [];
+  const response = await client.streamMessage([], undefined, [], {
+    onEvent: (event) => events.push(event), onText: (text) => events.push({ type: "text", text }),
+  });
+  assert.deepEqual(response.content, content);
+  assert.deepEqual(events.map((e) => e.type), ["thinking_start", "thinking_delta", "thinking_done", "text",
+    "tool_start", "tool_input_delta", "tool_input_delta", "tool_input_done",
+    "tool_start", "tool_input_delta", "tool_input_delta", "tool_input_done"]);
+  for (const index of [2, 3]) {
+    const input = events.filter((e) => e.type === "tool_input_delta" && e.index === index);
+    assert.deepEqual(JSON.parse(input.map((e) => e.content).join("")), content[index].input);
+  }
+});
+
+test("valid chunks refresh the watchdog and Ctrl+C during a stream skips fallback", async (t) => {
+  const controller = new AbortController();
+  let requests = 0;
+  const events = messageEvents({ ...answer, role: "assistant" });
+  const chunks = await Promise.all(events.map((event) => sse([event]).arrayBuffer()));
+  t.mock.method(globalThis, "fetch", async (_, { signal }) => {
+    requests++;
+    let index = 0;
+    const body = new ReadableStream({
+      start(output) {
+        const timer = setInterval(() => {
+          output.enqueue(new Uint8Array(chunks[index++]));
+          if (index === chunks.length) {
+            clearInterval(timer);
+            output.close();
+          }
+        }, 35);
+        signal.addEventListener("abort", () => {
+          clearInterval(timer);
+          output.error(signal.reason);
+        }, { once: true });
+      },
+    });
+    return new Response(body, { headers: { "content-type": "text/event-stream" } });
+  });
+  const client = createDeepSeekClient({ model: "deepseek-flash", apiKey: "test", streamTimeoutMs: 150 });
+  assert.equal((await client.streamMessage([])).content[0].text, "完成");
+  const reason = new Error("取消流式回答");
+  await assert.rejects(client.streamMessage([], controller.signal, [], {
+    onText: () => controller.abort(reason),
+  }), (error) => error === reason);
+  assert.equal(requests, 2);
+  assert.match(client.cost.describe(), /已返回用量的 API 请求 2 次/);
+});
+
+test("the tool executor limits parallel reads, preserves exclusive barriers, and returns results in call order", async () => {
+  const calls = [
+    ...["one", "two", "three", "four", "five"].map((id) => ({ id, name: "read" })),
+    { id: "write", name: "write" }, { id: "read_last", name: "read" },
+    { id: "independent", name: "readonly_exclusive" },
+  ];
+  const gates = new Map(calls.map(({ id }) => [id, Promise.withResolvers()]));
+  const started = [];
+  const events = [];
+  let contents = "original";
+  async function call({ id }) {
+    started.push(id);
+    await gates.get(id).promise;
+    if (id === "two") throw new Error("missing");
+    if (id === "write") contents = "updated";
+    return contents;
+  }
+  const read = buildTool({ name: "read", isReadOnly: true, isConcurrencySafe: true, schema, call });
+  const write = buildTool({ name: "write", schema, call });
+  const exclusive = buildTool({ name: "readonly_exclusive", isReadOnly: true, schema, call });
+  assert.equal(exclusive.isConcurrencySafe, false);
+  const executor = new StreamingToolExecutor(new ToolRegistry([read, write, exclusive]), { cwd: tmpdir() },
+    (event) => events.push(event));
+  for (const { id, name } of calls) executor.addTool({ ...makeCall(name, { id }), id });
+
+  const running = executor.executeAll();
+  assert.deepEqual(started, ["one", "two", "three", "four"]);
+  for (const id of ["four", "three", "two"]) gates.get(id).resolve();
+  await setImmediate();
+  assert.deepEqual(events.filter((event) => event.type === "tool_progress").map((event) => event.toolUseId),
+    ["four", "three", "two"]);
+  assert.equal(started.length, 4);
+
+  for (const [finished, next] of [
+    ["one", "five"], ["five", "write"], ["write", "read_last"], ["read_last", "independent"],
+  ]) {
+    const previousCount = started.length;
+    gates.get(finished).resolve();
+    await setImmediate();
+    assert.deepEqual(started.slice(previousCount), [next]);
+  }
+  gates.get("independent").resolve();
+  const results = await running;
+  assert.deepEqual(results.map((result) => result.tool_use_id), calls.map(({ id }) => id));
+  assert.deepEqual(results.map((result) => result.content),
+    ["original", "missing", "original", "original", "original", "updated", "updated", "updated"]);
+  assert.equal(results[1].is_error, true);
+  assert.deepEqual(events.filter((event) => event.type === "tool_result").map((event) => event.toolUseId),
+    calls.map(({ id }) => id));
+});
+
+test("aborting parallel tools waits for sibling cleanup before rejecting", async () => {
+  const controller = new AbortController();
+  const cleanup = Promise.withResolvers();
+  const cancelled = [];
+  const reason = new Error("cancelled by user");
+  const tool = buildTool({
+    name: "read", isConcurrencySafe: true, isReadOnly: true, schema,
+    async call({ id }, { abortSignal }) {
+      await new Promise((resolve) => abortSignal.addEventListener("abort", resolve, { once: true }));
+      if (id === "two") await cleanup.promise;
+      cancelled.push(id);
+      throw abortSignal.reason;
+    },
+  });
+  const executor = new StreamingToolExecutor(new ToolRegistry([tool]), { cwd: tmpdir(), abortSignal: controller.signal });
+  for (const id of ["one", "two"]) executor.addTool({ ...makeCall("read", { id }), id });
+  const running = executor.executeAll();
+  let finished = false;
+  const rejection = assert.rejects(running, (error) => {
+    finished = true;
+    return error === reason;
+  });
+  controller.abort(reason);
+  await setImmediate();
+  assert.deepEqual(cancelled, ["one"]);
+  assert.equal(finished, false);
+  cleanup.resolve();
+  await rejection;
+  assert.deepEqual(cancelled, ["one", "two"]);
+});
+
+test("Agent rejects duplicate or missing tool-use IDs before executing any tool", async () => {
+  let executions = 0;
+  const tool = buildTool({
+    name: "test_tool", schema,
+    async call() {
+      executions++;
+      return "ok";
+    },
+  });
+  for (const [id, error] of [["call_1", /重复的 tool_use_id/], [undefined, /缺少 tool_use_id/]]) {
+    const client = {
+      async streamMessage() {
+        return { ...answer, stop_reason: "tool_use",
+          content: [makeCall(tool.name), { ...makeCall(tool.name), id }] };
+      },
+    };
+    const agent = new Agent(client, new ToolRegistry([tool]), tmpdir());
+    await assert.rejects(agent.run("检查"), error);
+    assert.equal(executions, 0);
+  }
 });

@@ -11,7 +11,7 @@ function fixture(t) {
   return workdir;
 }
 
-test("loads only global, nearest project, and current directory rules in order", (t) => {
+test("loads only global, nearest project, and current directory rules in order", async (t) => {
   const base = fixture(t);
   const root = join(base, "project");
   const cwd = join(root, "src", "feature");
@@ -24,23 +24,23 @@ test("loads only global, nearest project, and current directory rules in order",
   writeFileSync(join(root, "RULES.md"), "project rule");
   writeFileSync(join(root, "src", "RULES.md"), "ignored intermediate rule");
   writeFileSync(join(cwd, "RULES.md"), "local rule");
-  assert.equal(findProjectRoot(cwd), root);
-  assert.equal(findProjectRoot(base), base);
-  assert.deepEqual(loadRules(cwd, base), [
+  assert.equal(await findProjectRoot(cwd), root);
+  assert.equal(await findProjectRoot(base), base);
+  assert.deepEqual(await loadRules(cwd, base), [
     { level: "global", path: join(config, "RULES.md"), content: "global rule" },
     { level: "project", path: join(root, "RULES.md"), content: "project rule" },
     { level: "local", path: join(cwd, "RULES.md"), content: "local rule" },
   ]);
-  assert.deepEqual(loadRules(root, base).map(({ level }) => level), ["global", "project"]);
+  assert.deepEqual((await loadRules(root, base)).map(({ level }) => level), ["global", "project"]);
   writeFileSync(join(cwd, "RULES.md"), "\n  ");
-  assert.deepEqual(loadRules(cwd, base).map(({ level }) => level), ["global", "project"]);
+  assert.deepEqual((await loadRules(cwd, base)).map(({ level }) => level), ["global", "project"]);
 });
 
-test("initializes the current directory exclusively and respects read-only mode", (t) => {
+test("initializes the current directory exclusively and respects read-only mode", async (t) => {
   const cwd = fixture(t);
   const path = join(cwd, "RULES.md");
-  assert.equal(findProjectRoot(cwd), cwd);
-  assert.deepEqual(loadRules(cwd, cwd), []);
+  assert.equal(await findProjectRoot(cwd), cwd);
+  assert.deepEqual(await loadRules(cwd, cwd), []);
   assert.match(initRulesFile(cwd, true), /只读/);
   assert.equal(existsSync(path), false);
   assert.match(initRulesFile(cwd), /已创建/);

@@ -55,6 +55,14 @@ export function ToolResultMessage({ name, content, isError }: TextProps & { name
   );
 }
 
+export function ToolCancelledMessage({ name, content }: TextProps & { name: string }) {
+  return (
+    <Box paddingLeft={3} paddingRight={1}>
+      <Text color="yellow">⊘ {cleanMessageText(name)} · {cleanMessageText(content)}</Text>
+    </Box>
+  );
+}
+
 export function SystemMessage({ content }: TextProps) {
   return <Box paddingX={1}><Text color="cyan">{cleanMessageText(content)}</Text></Box>;
 }

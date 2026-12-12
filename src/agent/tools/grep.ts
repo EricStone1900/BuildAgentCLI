@@ -101,6 +101,7 @@ async function* singleFile(path: string) {
 export const grep = buildTool({
   name: "grep",
   isReadOnly: true,
+  isConcurrencySafe: true,
   schema: {
     description: "Search UTF-8 files for a case-insensitive regular expression. Returns paths, line numbers, and matching lines.",
     input_schema: {

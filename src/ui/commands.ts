@@ -1,5 +1,5 @@
 export type CommandResult =
-  | { type: "message"; content: string }
+  | { type: "message"; content: string | Promise<string> }
   | { type: "clear" }
   | { type: "exit" };
 
@@ -10,7 +10,7 @@ type Command = {
   execute: () => CommandResult;
 };
 
-export function createCommandRouter(queries: ReadonlyMap<string, () => string>) {
+export function createCommandRouter(queries: ReadonlyMap<string, () => string | Promise<string>>) {
   const commands: Command[] = [
     { name: "/help", description: "查看帮助", execute: () => ({ type: "message", content: help() }) },
     { name: "/clear", description: "清空对话显示，保留会话上下文", execute: () => ({ type: "clear" }) },

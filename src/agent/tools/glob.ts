@@ -5,6 +5,7 @@ import { SearchResults, resolveSearchPath, searchInput, searchRelativePath, walk
 export const glob = buildTool({
   name: "glob",
   isReadOnly: true,
+  isConcurrencySafe: true,
   schema: {
     description: "Find files by glob pattern, such as **/*.ts. Returns workspace-relative paths.",
     input_schema: {

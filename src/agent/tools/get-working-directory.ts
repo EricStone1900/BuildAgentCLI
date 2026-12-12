@@ -3,6 +3,7 @@ import { buildTool } from "../tool.js";
 export const getWorkingDirectory = buildTool({
   name: "get_working_directory",
   isReadOnly: true,
+  isConcurrencySafe: true,
   schema: {
     description: "Get the absolute path of the CLI's current working directory.",
     input_schema: { type: "object", properties: {}, additionalProperties: false },

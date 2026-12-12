@@ -1,9 +1,26 @@
-import type Anthropic from "@anthropic-ai/sdk";
+type Usage = Partial<Record<"input_tokens" | "output_tokens" | "cache_read_input_tokens" |
+  "cache_creation_input_tokens", number | null>>;
 
-export function getTokenUsage({ usage }: Anthropic.Message) {
+export function getTokenUsage({ usage }: { usage: Usage }) {
   const cacheHitTokens = usage.cache_read_input_tokens ?? 0;
-  const cacheMissTokens = usage.input_tokens + (usage.cache_creation_input_tokens ?? 0);
-  return { inputTokens: cacheHitTokens + cacheMissTokens, cacheHitTokens, outputTokens: usage.output_tokens };
+  const cacheMissTokens = (usage.input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0);
+  return { inputTokens: cacheHitTokens + cacheMissTokens, cacheHitTokens, outputTokens: usage.output_tokens ?? 0 };
+}
+
+export function mergeErrorUsage(error: unknown, usage: Usage = {}): Usage | undefined {
+  // DeepSeek can attach cumulative usage to a terminal SSE error.
+  if (!error || typeof error !== "object" || !("usage" in error) ||
+      !error.usage || typeof error.usage !== "object") return;
+  const next = { ...usage };
+  let received = false;
+  for (const field of ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"] as const) {
+    const value = (error.usage as Usage)[field];
+    if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) {
+      next[field] = value;
+      received = true;
+    }
+  }
+  return received ? next : undefined;
 }
 
 // CNY per million tokens at off-peak rates. Peak rates are twice these values.
@@ -39,16 +56,19 @@ export class CostTracker {
     this.output += outputTokens;
   }
 
-  private estimate() {
+  private estimate(inputTokens = this.input, cacheHits = this.cacheHits, outputTokens = this.output) {
     const rates = pricingFor(this.model);
     if (!rates) return {};
-    const input = (this.cacheHits * rates.hit + (this.input - this.cacheHits) * rates.miss) / 1_000_000;
-    const output = this.output * rates.output / 1_000_000;
+    const input = (cacheHits * rates.hit + (inputTokens - cacheHits) * rates.miss) / 1_000_000;
+    const output = outputTokens * rates.output / 1_000_000;
     return { input, output, total: input + output };
   }
 
-  summary(): string {
-    return `[会话累计 · 输入 ${this.input} tokens | 输出 ${this.output} tokens | 预估费用 ${costRange(this.estimate().total)}]`;
+  summary(pending?: ReturnType<typeof getTokenUsage>): string {
+    const input = this.input + (pending?.inputTokens ?? 0);
+    const output = this.output + (pending?.outputTokens ?? 0);
+    const hits = this.cacheHits + (pending?.cacheHitTokens ?? 0);
+    return `[会话累计 · 输入 ${input} tokens | 输出 ${output} tokens | 预估费用 ${costRange(this.estimate(input, hits, output).total)}]`;
   }
 
   describe(): string {

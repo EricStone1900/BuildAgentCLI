@@ -4,13 +4,12 @@ import { DEFAULT_CONFIG } from "../config.js";
 import { formatHistory } from "../history.js";
 import {
   formatConversationStats,
-  previewToolResult,
   limitToolResults,
   toApiMessages,
   type AgentMessage,
 } from "./messages.js";
 import type { ToolRegistry } from "./tool-registry.js";
-import type { ToolContext } from "./tool.js";
+import { StreamingToolExecutor } from "./tool-executor.js";
 import type { OnOutput } from "./output.js";
 import { buildSystemPrompt, sectionsToString, splitPromptForCache, type SystemPrompt } from "./prompt.js";
 import { describeRules, loadRules } from "./rules.js";
@@ -20,7 +19,7 @@ export class Agent {
   private running = false;
 
   constructor(
-    private readonly client: Pick<ReturnType<typeof createDeepSeekClient>, "completeMessage">,
+    private readonly client: Pick<ReturnType<typeof createDeepSeekClient>, "streamMessage">,
     private readonly toolRegistry: ToolRegistry,
     private readonly cwd: string,
     private readonly maxTurns = DEFAULT_CONFIG.maxTurns,
@@ -31,12 +30,12 @@ export class Agent {
     return formatHistory(this.history);
   }
 
-  describeRules(): string {
+  async describeRules(): Promise<string> {
     if (this.customSystemPrompt !== undefined) return "自定义系统提示词已启用，当前未加载 RULES.md。";
-    return describeRules(loadRules(this.cwd));
+    return describeRules(await loadRules(this.cwd));
   }
 
-  getSystemPrompt(now?: Date): SystemPrompt {
+  async getSystemPrompt(now?: Date): Promise<SystemPrompt> {
     if (this.customSystemPrompt !== undefined) {
       return { text: this.customSystemPrompt, sections: null };
     }
@@ -44,7 +43,7 @@ export class Agent {
       tools: this.toolRegistry.getSortedTools(),
       cwd: this.cwd,
       now,
-      rules: loadRules(this.cwd),
+      rules: await loadRules(this.cwd),
     });
     return { text: sectionsToString(sections), sections };
   }
@@ -56,11 +55,10 @@ export class Agent {
     this.history.push({ type: "user", role: "user", content: prompt, timestamp: Date.now() });
     let turns = 0;
     let completed = false;
-    const toolContext: ToolContext = { cwd: this.cwd, abortSignal: signal };
 
     try {
       const tools = this.toolRegistry.toApiTools();
-      const { text, sections } = this.getSystemPrompt();
+      const { text, sections } = await this.getSystemPrompt();
       const systemPrompt: SystemPromptInput = sections
         ? splitPromptForCache(sections).map(({ text, cacheScope }) => ({
           type: "text",
@@ -71,8 +69,12 @@ export class Agent {
       while (turns < this.maxTurns) {
         signal?.throwIfAborted();
         turns++;
-        const response = await this.client.completeMessage(toApiMessages(this.history), signal, tools, {
+        onOutput?.({ type: "stream_start" });
+        const response = await this.client.streamMessage(toApiMessages(this.history), signal, tools, {
           systemPrompt,
+          onEvent: onOutput,
+          onText: (content) => onOutput?.({ type: "text_delta", content }),
+          onUsageDelta: (content) => onOutput?.({ type: "usage_delta", content }),
           onUsage: (cost) => onOutput?.({ type: "usage", content: cost.summary() }),
           onRetry: (content) => onOutput?.({ type: "retry", content }),
         });
@@ -99,32 +101,18 @@ export class Agent {
           if (stopReason === "tool_use") throw new Error("DeepSeek 请求调用工具，但未返回工具调用内容。");
           const reply = toChatReply(response).text;
           completed = true;
-          onOutput?.({ type: "assistant", content: reply });
+          onOutput?.({ type: "text_done", content: reply });
           return reply;
         }
 
+        const text = content.flatMap((block) => block.type === "text" ? [block.text] : []).join("\n");
+        onOutput?.({ type: "text_done", content: text });
+
         // 最后一轮若仍请求工具，下一轮已无法把结果发给模型。
         if (turns === this.maxTurns) break;
-
-        for (const block of content) {
-          if (block.type === "text" && block.text) {
-            onOutput?.({ type: "assistant", content: block.text });
-          }
-        }
-        const toolResults = [];
-        for (const call of toolCalls) {
-          signal?.throwIfAborted();
-          onOutput?.({ type: "tool_call", name: call.name, input: call.input });
-          const result = await this.toolRegistry.execute(call, toolContext);
-          toolResults.push(result);
-          onOutput?.({
-            type: "tool_result",
-            name: call.name,
-            content: previewToolResult(result.content),
-            isError: result.is_error === true,
-          });
-        }
-        signal?.throwIfAborted();
+        const executor = new StreamingToolExecutor(this.toolRegistry, { cwd: this.cwd, abortSignal: signal }, onOutput);
+        for (const call of toolCalls) executor.addTool(call);
+        const toolResults = await executor.executeAll();
 
         this.history.push({
           type: "tool_result",

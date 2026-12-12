@@ -1,3 +1,4 @@
+import { messageEvents, sse } from "./sse.mjs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 
 const require = createRequire(import.meta.url);
@@ -39,11 +40,13 @@ globalThis.fetch = async (url, options) => {
     });
   }
 
-  return Response.json({
+  const message = {
     id: `msg_${requestCount}`,
     role: "assistant",
     type: "message",
     usage: { input_tokens: 5, output_tokens: 2, cache_read_input_tokens: 3 },
     ...response,
-  });
+  };
+  if (JSON.parse(body).stream) return sse(response.events ?? messageEvents(message));
+  return Response.json(message);
 };

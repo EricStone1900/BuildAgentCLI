@@ -1,6 +1,7 @@
 import { stdin, stderr } from "node:process";
 import { createInterface } from "node:readline";
 import type { ChatMessage, ChatReply, createDeepSeekClient } from "./deepseek.js";
+import { finishStartup } from "./perf.js";
 import { formatHistory } from "./history.js";
 
 export function printReply(reply: ChatReply, historyLength?: number) {
@@ -27,7 +28,7 @@ export async function runChat(client: ReturnType<typeof createDeepSeekClient>, d
 
 export async function runConversation(
   onPrompt: (prompt: string, signal: AbortSignal) => Promise<void>,
-  commands: ReadonlyMap<string, () => string>,
+  commands: ReadonlyMap<string, () => string | Promise<string>>,
 ) {
   const interactive = Boolean(stdin.isTTY && stderr.isTTY);
   const lines = createInterface({ input: stdin, output: stderr, terminal: interactive, prompt: "用户>: " });
@@ -47,6 +48,8 @@ export async function runConversation(
       lines.prompt();
     }
 
+    finishStartup("conversation_ready");
+
     for await (const line of lines) {
       const prompt = line.trim();
       if (controller.signal.aborted || prompt.toLowerCase() === "exit") break;
@@ -54,7 +57,7 @@ export async function runConversation(
       if (prompt) {
         try {
           const command = commands.get(prompt);
-          if (command) console.error(command());
+          if (command) console.error(await command());
           else await onPrompt(prompt, controller.signal);
         } catch (error) {
           if (controller.signal.aborted) break;

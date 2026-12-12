@@ -13,7 +13,7 @@ const uiUrl = new URL("../src/ui/", import.meta.url).href;
 const hooks = registerHooks({
   resolve(specifier, context, nextResolve) {
     if (context.parentURL?.startsWith(uiUrl) && specifier.startsWith(".") && specifier.endsWith(".js")) {
-      if (["./message.js", "./use-terminal-size.js"].includes(specifier)) {
+      if (["./message.js", "./use-terminal-size.js", "./use-streaming.js"].includes(specifier)) {
         return nextResolve(specifier.slice(0, -3) + ".ts", context);
       }
       return nextResolve(specifier.slice(0, -3) + ".tsx", context);
@@ -34,6 +34,7 @@ const { messageFromOutput } = await import("../src/ui/message.ts");
 const { StatusBar } = await import("../src/ui/status-bar.tsx");
 const { Welcome } = await import("../src/ui/welcome.tsx");
 const { useTerminalSize } = await import("../src/ui/use-terminal-size.ts");
+const { useStreaming } = await import("../src/ui/use-streaming.ts");
 hooks.deregister();
 
 test("fenced code preserves indentation, language and surrounding text", () => {
@@ -60,6 +61,7 @@ test("the Ink message list appends each entry once and renders bounded tool prev
     messageFromOutput({ type: "tool_call", name: "read_file", input: { path: "甲".repeat(125) + "隐藏参数" } }),
     messageFromOutput({ type: "tool_result", name: "read_file", content: "一\n二\n三\n四\n五\n隐藏结果", isError: false }),
     messageFromOutput({ type: "tool_result", name: "missing", content: "没有此工具", isError: true }),
+    messageFromOutput({ type: "tool_cancelled", toolUseId: "write", name: "file_write", content: "已取消" }),
     { type: "assistant", content: "第一轮回答\n```sh\n  echo OK\n```\n结尾\x1b[2J" },
   ];
   const instance = render(list(entries), { stdout, patchConsole: false });
@@ -69,7 +71,7 @@ test("the Ink message list appends each entry once and renders bounded tool prev
   const rawOutput = chunks.join("");
   const output = stripVTControlCharacters(rawOutput);
   const expected = ["❯ 第一轮提问", "⚡ read_file", "← read_file",
-    "其余内容已省略", "✗ missing", "第一轮回答", "│   echo OK", "结尾", "❯ 第二轮提问"];
+    "其余内容已省略", "✗ missing", "⊘ file_write · 已取消", "第一轮回答", "│   echo OK", "结尾", "❯ 第二轮提问"];
   let cursor = -1;
   for (const text of expected) {
     const index = output.indexOf(text, cursor + 1);
@@ -79,6 +81,25 @@ test("the Ink message list appends each entry once and renders bounded tool prev
   }
   assert.doesNotMatch(rawOutput, /隐藏参数|隐藏结果|\x1b\[2J/);
   assert.equal(messageFromOutput({ type: "transcript", messages: [] }), undefined);
+});
+
+test("the Ink message list replaces the streaming row with one completed answer", (t) => {
+  const stdout = new PassThrough();
+  const frames = [];
+  stdout.on("data", (chunk) => frames.push(stripVTControlCharacters(chunk.toString())));
+  const content = "这是一段回答";
+  const instance = render(createElement(MessageList, { messages: [], streamingText: content.slice(0, 3) }),
+    { stdout, debug: true, patchConsole: false });
+  t.after(() => instance.unmount());
+
+  assert.match(frames.at(-1), /这是一▍/);
+  assert.equal(messageFromOutput({ type: "text_delta", content }), undefined);
+  const completed = messageFromOutput({ type: "text_done", content });
+  instance.rerender(createElement(MessageList, { messages: [{ ...completed, id: 0, timestamp: 0 }] }));
+
+  assert.equal(frames.at(-1).split(content).length - 1, 1);
+  assert.doesNotMatch(frames.at(-1), /▍/);
+  assert.equal(messageFromOutput({ type: "text_done", content: "" }), undefined);
 });
 
 test("the status bar adapts its details to terminal width and running state", async (t) => {
@@ -132,4 +153,35 @@ test("the welcome screen shows session metadata and condenses in a short termina
   instance.rerender(welcome(42, 10));
   assert.match(frame, /JackCLI v0\.1\.0/);
   assert.doesNotMatch(frame, /╭|\/workspace\/demo/);
+});
+
+test("10,000 deltas are batched and a fallback clears pending previews", async (t) => {
+  const stdout = new PassThrough();
+  let stream;
+  let renders = 0;
+  function Probe() {
+    stream = useStreaming(() => {});
+    renders++;
+    return null;
+  }
+  const instance = render(createElement(Probe), { stdout, debug: true, patchConsole: false });
+  t.after(() => instance.unmount());
+  stream.handle({ type: "stream_start" });
+  for (let i = 0; i < 10000; i++) stream.handle({ type: "text_delta", content: "好" });
+  assert.equal(stream.frame.text, "好");
+  await new Promise((resolve) => setTimeout(resolve, 55));
+  assert.equal(stream.frame.text, "好".repeat(10000));
+  assert.ok(renders <= 5, String(renders));
+  stream.handle({ type: "thinking_start", index: 1 });
+  stream.handle({ type: "thinking_delta", index: 1, content: "示例" });
+  stream.handle({ type: "thinking_done", index: 1, content: "示例" });
+  stream.handle({ type: "tool_start", index: 2, name: "glob", id: "t" });
+  stream.handle({ type: "tool_input_delta", index: 2, content: '{"pattern":' });
+  stream.handle({ type: "tool_input_delta", index: 2, content: '"*.ts"}' });
+  stream.handle({ type: "fallback", content: "中断" });
+  await new Promise((resolve) => setTimeout(resolve, 55));
+  assert.deepEqual(stream.frame, { text: "", thoughts: [] });
+  assert.equal(stream.incomplete().length, 10000);
+  stream.handle({ type: "text_done", content: "恢复" });
+  assert.equal(stream.incomplete(), "");
 });
