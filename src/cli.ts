@@ -3,6 +3,7 @@
 import { createRequire } from "node:module";
 import { loadEnvFile } from "node:process";
 import { Command, InvalidArgumentError } from "commander";
+import { runAgent } from "./agent.js";
 import { printReply, runChat } from "./chat.js";
 import { createDeepSeekClient } from "./deepseek.js";
 import { DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS, execShell } from "./shell.js";
@@ -64,6 +65,31 @@ program
     }
     const client = createClientForCommand(command);
     printReply(await client.complete([{ role: "user", content: prompt }]));
+  });
+
+program
+  .command("agent")
+  .argument("<问题...>", "要交给 Agent 的任务")
+  .description("运行一次可调用工具的 Agent 任务")
+  .helpOption("-h, --help", "显示帮助")
+  .action(async (words: string[], _options: ChatOptions, command: Command) => {
+    const prompt = words.join(" ").trim();
+    if (!prompt) throw new Error('请提供任务，例如 jackcli agent "当前工作目录是什么？"。');
+
+    const client = createClientForCommand(command);
+    const controller = new AbortController();
+    const interrupt = () => controller.abort();
+    process.on("SIGINT", interrupt);
+
+    try {
+      printReply(await runAgent(client, prompt, controller.signal));
+    } catch (error) {
+      if (!controller.signal.aborted) throw error;
+      console.error("Agent 已中断。");
+      process.exitCode = 130;
+    } finally {
+      process.off("SIGINT", interrupt);
+    }
   });
 
 program

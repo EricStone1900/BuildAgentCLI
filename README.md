@@ -32,6 +32,14 @@ jackcli --version
 
 也可以运行 `npm start -- chat`。运行 `npm run typecheck` 可单独检查类型。
 
+## 运行 Agent
+
+```sh
+jackcli agent "请调用工具并告诉我当前工作目录的绝对路径"
+```
+
+`agent` 在一次任务中可多次请求 DeepSeek。模型可以调用 `get_working_directory` 获取 CLI 的当前工作目录，再根据回传的结果回答。每次任务最多请求模型 10 次，可按 Ctrl+C 中断。
+
 ## 执行本地命令
 
 `jackcli exec <command>` 通过 `/bin/sh` 在当前目录执行命令，支持 macOS 和 Linux，无需配置 `DS_API_KEY`。
