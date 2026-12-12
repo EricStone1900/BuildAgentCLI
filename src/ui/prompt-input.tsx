@@ -1,8 +1,9 @@
-import { useRef, useState } from "react";
+import { useState } from "react";
 import { Box, Text, useInput } from "ink";
-import { emptyInputHistory, updateInputHistory } from "./input-history.js";
+import { updateInputHistory, type InputHistory } from "./input-history.js";
 
 type PromptInputProps = {
+  history: { current: InputHistory };
   onSubmit: (prompt: string) => boolean;
   onInterrupt: () => void;
   onExit: () => void;
@@ -11,9 +12,8 @@ type PromptInputProps = {
 
 const segmenter = new Intl.Segmenter();
 
-export function PromptInput({ onSubmit, onInterrupt, onExit, disabled = false }: PromptInputProps) {
-  const history = useRef(emptyInputHistory);
-  const [input, setInput] = useState("");
+export function PromptInput({ history, onSubmit, onInterrupt, onExit, disabled = false }: PromptInputProps) {
+  const [input, setInput] = useState(() => history.current.input);
 
   function update(action: Parameters<typeof updateInputHistory>[1]) {
     // A key can arrive before React commits the previous input update.

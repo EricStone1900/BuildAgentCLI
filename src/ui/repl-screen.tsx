@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Box, Text, useApp } from "ink";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Box, useApp } from "ink";
 import type { Agent } from "../agent/agent.js";
 import type { OnOutput } from "../agent/output.js";
 import { cleanMessageText, messageFromOutput, type Message, type MessageContent } from "./message.js";
@@ -7,24 +7,41 @@ import { MessageList } from "./message-list.js";
 import { PromptInput } from "./prompt-input.js";
 import { Spinner } from "./spinner.js";
 import { StatusBar } from "./status-bar.js";
+import { Welcome } from "./welcome.js";
+import { createCommandRouter } from "./commands.js";
+import type { InputHistory } from "./input-history.js";
+import { useTerminalSize } from "./use-terminal-size.js";
 
 const THINKING = "正在思考";
 
-export type AppProps = {
+export type ReplScreenProps = {
   agent: Pick<Agent, "run">;
   version: string;
   model: string;
+  cwd: string;
   toolCount: number;
   readOnly: boolean;
   commands: ReadonlyMap<string, () => string>;
 };
 
-export function App({ agent, version, model, toolCount, readOnly, commands }: AppProps) {
+type ScreenProps = ReplScreenProps & {
+  showWelcomeInitially: boolean;
+  inputHistory: { current: InputHistory };
+  onClear: () => void;
+};
+
+export function ReplScreen({
+  agent, version, model, cwd, toolCount, readOnly, commands,
+  showWelcomeInitially, inputHistory, onClear,
+}: ScreenProps) {
   const { exit } = useApp();
+  const { columns, rows } = useTerminalSize();
   const [messages, setMessages] = useState<Message[]>([]);
+  const [showWelcome, setShowWelcome] = useState(showWelcomeInitially);
   const [runningLabel, setRunningLabel] = useState<string | null>(null);
   const active = useRef<AbortController | null>(null);
   const nextId = useRef(0);
+  const routeCommand = useMemo(() => createCommandRouter(commands), [commands]);
 
   function addMessage(content: MessageContent) {
     const message = { ...content, id: nextId.current++, timestamp: Date.now() };
@@ -89,28 +106,39 @@ export function App({ agent, version, model, toolCount, readOnly, commands }: Ap
 
   function submit(prompt: string): boolean {
     if (active.current) return false;
-    if (prompt.toLowerCase() === "exit") {
-      requestExit();
-      return false;
+    try {
+      const result = routeCommand(prompt);
+      if (result?.type === "exit") {
+        requestExit();
+        return false;
+      }
+      if (result?.type === "clear") {
+        onClear();
+        // Let PromptInput record /clear before the current screen unmounts.
+        queueMicrotask(exit);
+        return true;
+      }
+      setShowWelcome(false);
+      if (result) addMessage({ type: "system", content: result.content });
+      else void runPrompt(prompt);
+    } catch (error) {
+      setShowWelcome(false);
+      addMessage({ type: "error", content: error instanceof Error ? error.message : "命令执行失败。" });
     }
-    const command = commands.get(prompt);
-    if (command) addMessage({ type: "system", content: command() });
-    else void runPrompt(prompt);
     return true;
   }
 
   return (
     <Box flexDirection="column">
-      <MessageList messages={messages} header={
-        <>
-          <Text bold color="cyan">JackCLI v{version}</Text>
-          <Text dimColor>{Array.from(commands.keys()).join("  ")}</Text>
-        </>
-      } />
+      {showWelcome
+        ? <Welcome version={version} model={model} cwd={cwd} toolCount={toolCount} readOnly={readOnly}
+          columns={columns} rows={rows} />
+        : <MessageList messages={messages} compact={rows <= 12} />}
       {runningLabel !== null && <Box paddingX={1}><Spinner label={runningLabel} /></Box>}
-      <PromptInput onSubmit={submit} onInterrupt={interrupt} onExit={requestExit} disabled={runningLabel !== null} />
+      <PromptInput history={inputHistory} onSubmit={submit} onInterrupt={interrupt} onExit={requestExit}
+        disabled={runningLabel !== null} />
       <StatusBar model={model} messageCount={messages.length} toolCount={toolCount}
-        readOnly={readOnly} isRunning={runningLabel !== null} />
+        readOnly={readOnly} isRunning={runningLabel !== null} columns={columns} />
     </Box>
   );
 }

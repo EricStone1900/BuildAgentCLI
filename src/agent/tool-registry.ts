@@ -22,6 +22,14 @@ export class ToolRegistry {
     return Array.from(this.tools.values());
   }
 
+  getSortedTools(): Tool[] {
+    return this.getAll().sort((a, b) => {
+      if (a.name < b.name) return -1;
+      if (a.name > b.name) return 1;
+      return 0;
+    });
+  }
+
   getReadOnly(): Tool[] {
     return this.getAll().filter((tool) => tool.isReadOnly === true);
   }
@@ -35,7 +43,7 @@ export class ToolRegistry {
   }
 
   toApiTools(): Anthropic.Tool[] {
-    return this.getAll().map(({ name, schema }) => ({
+    return this.getSortedTools().map(({ name, schema }) => ({
       name,
       description: schema.description,
       input_schema: schema.input_schema,

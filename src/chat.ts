@@ -18,15 +18,16 @@ export async function runChat(client: ReturnType<typeof createDeepSeekClient>, d
     const reply = await client.complete([...history, userMessage], signal);
     history.push(userMessage, { role: "assistant", content: reply.text });
     printReply(reply, history.length);
-  }, () => formatHistory(history), describeConfig, () => client.cost.describe());
+  }, new Map([
+    ["/history", () => formatHistory(history)],
+    ["/config", describeConfig],
+    ["/cost", () => client.cost.describe()],
+  ]));
 }
 
 export async function runConversation(
   onPrompt: (prompt: string, signal: AbortSignal) => Promise<void>,
-  describeHistory: () => string,
-  describeConfig: () => string,
-  describeCost: () => string,
-  describeTools?: () => string,
+  commands: ReadonlyMap<string, () => string>,
 ) {
   const interactive = Boolean(stdin.isTTY && stderr.isTTY);
   const lines = createInterface({ input: stdin, output: stderr, terminal: interactive, prompt: "用户>: " });
@@ -42,8 +43,7 @@ export async function runConversation(
 
   try {
     if (interactive) {
-      const toolsHint = describeTools ? "，/tools 查看可用工具" : "";
-      console.error(`输入 /history 查看消息结构，/config 查看配置，/cost 查看会话成本${toolsHint}，输入 exit 或按 Ctrl+D 退出。`);
+      console.error(`可用命令 ${[...commands.keys()].join("、")}。输入 exit 或按 Ctrl+D 退出。`);
       lines.prompt();
     }
 
@@ -51,17 +51,11 @@ export async function runConversation(
       const prompt = line.trim();
       if (controller.signal.aborted || prompt.toLowerCase() === "exit") break;
 
-      if (prompt === "/history") {
-        console.error(describeHistory());
-      } else if (prompt === "/config") {
-        console.error(describeConfig());
-      } else if (prompt === "/cost") {
-        console.error(describeCost());
-      } else if (prompt === "/tools" && describeTools) {
-        console.error(describeTools());
-      } else if (prompt) {
+      if (prompt) {
         try {
-          await onPrompt(prompt, controller.signal);
+          const command = commands.get(prompt);
+          if (command) console.error(command());
+          else await onPrompt(prompt, controller.signal);
         } catch (error) {
           if (controller.signal.aborted) break;
           console.error(error instanceof Error ? error.message : "DeepSeek 请求失败。");

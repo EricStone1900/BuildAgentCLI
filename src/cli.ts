@@ -3,6 +3,8 @@
 import { createRequire } from "node:module";
 import { Command } from "commander";
 import { Agent } from "./agent/agent.js";
+import { describeSystemPrompt, formatSystemPromptPreview } from "./agent/prompt.js";
+import { initRulesFile } from "./agent/rules.js";
 import { createToolRegistry } from "./agent/tools.js";
 import { printReply, runChat, runConversation } from "./chat.js";
 import { createDeepSeekClient } from "./deepseek.js";
@@ -80,11 +82,13 @@ program
     if (words.length > 0 && !prompt) throw new Error('请提供任务，例如 jackcli agent "当前工作目录是什么？"。');
 
     const config = configForCommand(command);
-    const client = createDeepSeekClient({ ...config.values, apiKey: config.apiKey });
+    const { model, maxTurns, systemPrompt } = config.values;
+    const cwd = process.cwd();
+    const client = createDeepSeekClient({ model, apiKey: config.apiKey });
     const registry = createToolRegistry(config.values, { readOnly });
-    const agent = new Agent(client, registry, process.cwd(), config.values.maxTurns);
+    const agent = new Agent(client, registry, cwd, maxTurns, systemPrompt);
     if (!prompt) {
-      const tools = registry.getAll();
+      const tools = registry.getSortedTools();
       const describeHistory = () => agent.describeHistory();
       const describeConfig = () => formatConfig(config);
       const describeCost = () => client.cost.describe();
@@ -92,27 +96,32 @@ program
         `[可用工具 · ${tools.length} 个]`,
         ...tools.map(({ name, isReadOnly, schema }) => `${name} [${isReadOnly ? "只读" : "可写"}] ${schema.description}`),
       ].join("\n");
+      const commands = new Map([
+        ["/history", describeHistory],
+        ["/config", describeConfig],
+        ["/cost", describeCost],
+        ["/tools", describeTools],
+        ["/prompt", () => describeSystemPrompt(agent.getSystemPrompt(), tools.length)],
+        ["/prompt full", () => formatSystemPromptPreview(agent.getSystemPrompt())],
+        ["/rules", () => agent.describeRules()],
+        ["/init", () => initRulesFile(cwd, readOnly)],
+      ]);
 
       if (process.stdin.isTTY && process.stdout.isTTY && process.stderr.isTTY) {
         const { renderAgent } = await import("./ui/render.js");
         await renderAgent({
           agent,
           version,
-          model: config.values.model,
+          model,
+          cwd,
           toolCount: tools.length,
           readOnly: Boolean(readOnly),
-          commands: new Map([
-            ["/history", describeHistory],
-            ["/config", describeConfig],
-            ["/cost", describeCost],
-            ["/tools", describeTools],
-          ]),
+          commands,
         });
         return;
       }
 
-      await runConversation((input, signal) => runPlainAgent(agent, input, signal),
-        describeHistory, describeConfig, describeCost, describeTools);
+      await runConversation((input, signal) => runPlainAgent(agent, input, signal), commands);
       return;
     }
 

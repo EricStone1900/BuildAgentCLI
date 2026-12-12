@@ -5,6 +5,7 @@ import { StringDecoder } from "node:string_decoder";
 import { DEFAULT_CONFIG, MAX_SHELL_TIMEOUT_MS } from "./config.js";
 
 const KILL_GRACE_MS = 3_000;
+export const TOOL_SHELL = "/bin/sh";
 
 const dangerousCommands = [
   { pattern: /\brm\s+(?:[^\n;&|]*?\s)?["']?\/+(?:\*)?["']?(?=$|[\s;&|<>])/, reason: "删除根目录或其内容" },
@@ -72,7 +73,7 @@ export async function execShell(
 
   return new Promise((resolve) => {
     // 在 Unix 上创建独立进程组，使终止信号可以发送给同组的派生进程。
-    const child = spawn("/bin/sh", ["-c", command], {
+    const child = spawn(TOOL_SHELL, ["-c", command], {
       cwd,
       detached: true,
       stdio: ["ignore", "pipe", "pipe"],

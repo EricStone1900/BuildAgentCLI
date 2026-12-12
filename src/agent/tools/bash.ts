@@ -1,5 +1,5 @@
 import type { AppConfig } from "../../config.js";
-import { execShell } from "../../shell.js";
+import { execShell, TOOL_SHELL } from "../../shell.js";
 import { buildTool } from "../tool.js";
 
 export type BashSettings = Pick<AppConfig, "shellTimeoutMs" | "shellMaxOutputBytes">;
@@ -8,7 +8,7 @@ export function createBashTool({ shellTimeoutMs, shellMaxOutputBytes }: BashSett
   return buildTool({
     name: "bash",
     schema: {
-      description: "Execute a shell command with /bin/sh in the current working directory.",
+      description: `Execute a shell command with ${TOOL_SHELL} in the current working directory.`,
       input_schema: {
         type: "object",
         properties: { command: { type: "string", description: "The shell command to execute" } },

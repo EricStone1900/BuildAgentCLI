@@ -25,14 +25,17 @@ export function toChatReply(response: Anthropic.Message): ChatReply {
   return { text, ...getTokenUsage(response), stopReason: response.stop_reason };
 }
 
-type RequestNotifications = {
+export type SystemPromptInput = string | Anthropic.TextBlockParam[];
+
+type RequestOptions = {
   onUsage?: (cost: CostTracker) => void;
   onRetry?: (message: string) => void;
+  systemPrompt?: SystemPromptInput;
 };
 
 export function createDeepSeekClient(
   { model, systemPrompt, apiKey }: { model: string; systemPrompt?: string; apiKey?: string },
-  defaults: RequestNotifications = {},
+  defaults: RequestOptions = {},
 ) {
   const cost = new CostTracker(model);
   const client = new Anthropic({
@@ -46,7 +49,7 @@ export function createDeepSeekClient(
     messages: Anthropic.MessageParam[],
     signal?: AbortSignal,
     tools?: Anthropic.Tool[],
-    { onUsage, onRetry }: RequestNotifications = defaults,
+    { onUsage, onRetry, systemPrompt: requestPrompt }: RequestOptions = defaults,
   ): Promise<Anthropic.Message> {
     if (!apiKey) throw new Error("请在环境变量或当前目录的 .env 中设置 DS_API_KEY。");
 
@@ -56,7 +59,7 @@ export function createDeepSeekClient(
           model,
           max_tokens: 1024,
           thinking: { type: "disabled" },
-          system: systemPrompt,
+          system: requestPrompt ?? systemPrompt,
           messages,
           tools,
         },

@@ -1,4 +1,4 @@
-import { toChatReply, type createDeepSeekClient } from "../deepseek.js";
+import { toChatReply, type createDeepSeekClient, type SystemPromptInput } from "../deepseek.js";
 import { getTokenUsage } from "../cost.js";
 import { DEFAULT_CONFIG } from "../config.js";
 import { formatHistory } from "../history.js";
@@ -12,6 +12,8 @@ import {
 import type { ToolRegistry } from "./tool-registry.js";
 import type { ToolContext } from "./tool.js";
 import type { OnOutput } from "./output.js";
+import { buildSystemPrompt, sectionsToString, splitPromptForCache, type SystemPrompt } from "./prompt.js";
+import { describeRules, loadRules } from "./rules.js";
 
 export class Agent {
   private readonly history: AgentMessage[] = [];
@@ -22,10 +24,29 @@ export class Agent {
     private readonly toolRegistry: ToolRegistry,
     private readonly cwd: string,
     private readonly maxTurns = DEFAULT_CONFIG.maxTurns,
+    private readonly customSystemPrompt?: string,
   ) {}
 
   describeHistory(): string {
     return formatHistory(this.history);
+  }
+
+  describeRules(): string {
+    if (this.customSystemPrompt !== undefined) return "自定义系统提示词已启用，当前未加载 RULES.md。";
+    return describeRules(loadRules(this.cwd));
+  }
+
+  getSystemPrompt(now?: Date): SystemPrompt {
+    if (this.customSystemPrompt !== undefined) {
+      return { text: this.customSystemPrompt, sections: null };
+    }
+    const sections = buildSystemPrompt({
+      tools: this.toolRegistry.getSortedTools(),
+      cwd: this.cwd,
+      now,
+      rules: loadRules(this.cwd),
+    });
+    return { text: sectionsToString(sections), sections };
   }
 
   async run(prompt: string, signal?: AbortSignal, onOutput?: OnOutput): Promise<string> {
@@ -39,10 +60,19 @@ export class Agent {
 
     try {
       const tools = this.toolRegistry.toApiTools();
+      const { text, sections } = this.getSystemPrompt();
+      const systemPrompt: SystemPromptInput = sections
+        ? splitPromptForCache(sections).map(({ text, cacheScope }) => ({
+          type: "text",
+          text,
+          ...(cacheScope ? { cache_control: { type: cacheScope } } : {}),
+        }))
+        : text;
       while (turns < this.maxTurns) {
         signal?.throwIfAborted();
         turns++;
         const response = await this.client.completeMessage(toApiMessages(this.history), signal, tools, {
+          systemPrompt,
           onUsage: (cost) => onOutput?.({ type: "usage", content: cost.summary() }),
           onRetry: (content) => onOutput?.({ type: "retry", content }),
         });

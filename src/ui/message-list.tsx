@@ -1,4 +1,3 @@
-import { useMemo, type ReactNode } from "react";
 import { Box, Static, Text } from "ink";
 import type { Message } from "./message.js";
 import {
@@ -12,19 +11,14 @@ import {
   UserMessage,
 } from "./message-components.js";
 
-export function MessageList({ messages, header }: { messages: readonly Message[]; header: ReactNode }) {
-  // Use one Static region for the header and the append-only history.
-  const items = useMemo(() => [null, ...messages], [messages]);
-
+export function MessageList({ messages, compact = false }: { messages: Message[]; compact?: boolean }) {
   return (
     <>
-      <Static items={items}>
-        {(message) => message
-          ? <MessageRow key={message.id} message={message} />
-          : <Box key="header" flexDirection="column" paddingX={1}>{header}</Box>}
+      <Static items={messages}>
+        {(message) => <MessageRow key={message.id} message={message} />}
       </Static>
       {messages.length === 0 && (
-        <Box paddingX={1} paddingY={1}>
+        <Box paddingX={1} paddingY={compact ? 0 : 1}>
           <Text dimColor>输入问题开始对话…</Text>
         </Box>
       )}

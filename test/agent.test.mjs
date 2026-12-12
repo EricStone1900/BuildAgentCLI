@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { test } from "node:test";
@@ -61,7 +61,7 @@ test("one-shot read-only agent rejects write and Bash requests before they reach
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.requests.length, 2);
   for (const request of result.requests) {
-    assert.deepEqual(request.tools.map(({ name }) => name), ["get_working_directory", "read_file", "glob", "grep"]);
+    assert.deepEqual(request.tools.map(({ name }) => name), ["get_working_directory", "glob", "grep", "read_file"]);
   }
   const [write, shell, read] = result.requests[1].messages.at(-1).content;
   assert.deepEqual([write, shell].map(({ tool_use_id, is_error }) => [tool_use_id, is_error]), [
@@ -69,6 +69,89 @@ test("one-shot read-only agent rejects write and Bash requests before they reach
   ]);
   assert.deepEqual(read, { type: "tool_result", tool_use_id: "cwd", content: workdir });
   assert.deepEqual(readdirSync(workdir), []);
+});
+
+test("default Agent system prompt tracks API tools and remains identical through a retry", (t) => {
+  const workdir = realpathSync(mkdtempSync(join(tmpdir(), "jackcli-prompt-")));
+  t.after(() => rmSync(workdir, { recursive: true, force: true }));
+  const env = { MOCK_CONFIG_HOME: workdir, JACKCLI_SYSTEM_PROMPT: undefined, S17_SECRET: "never-send-this-value" };
+
+  for (const flags of [[], ["--read-only"]]) {
+    const result = runCLI([
+      { stop_reason: "tool_use", content: [toolUse("cwd")] },
+      { status: 503, headers: { "retry-after": "0" } },
+      answer("完成"),
+    ], ["agent", ...flags, prompt], env, undefined, workdir);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.requests.length, 3);
+    const first = result.requests[0];
+    const [prefix, suffix] = first.system;
+    assert.equal(first.system.length, 2);
+    assert.equal(prefix.type, "text");
+    assert.equal(suffix.type, "text");
+    assert.deepEqual(prefix.cache_control, { type: "ephemeral" });
+    assert.equal(Object.hasOwn(suffix, "cache_control"), false);
+    assert.match(prefix.text, /## Identity[\s\S]*## Response style/);
+    assert.match(suffix.text, /^## Environment/);
+    const listed = [...prefix.text.matchAll(/^- ([a-z_]+) \[(?:read-only|writable)\]: (.+)$/gm)];
+    assert.deepEqual(listed.map(([, name, description]) => ({ name, description })),
+      first.tools.map(({ name, description }) => ({ name, description })));
+    assert.ok(suffix.text.includes(`- Working directory: ${JSON.stringify(workdir)}`));
+    const text = first.system.map((block) => block.text).join("\n\n");
+    assert.doesNotMatch(text, /never-send-this-value|test-key|__DYNAMIC_BOUNDARY__/);
+    if (flags.length) assert.doesNotMatch(text, /\bbash\b|file_write|file_edit/);
+    for (const request of result.requests) {
+      assert.deepEqual(request.system, first.system);
+      assert.deepEqual(request.tools, first.tools);
+      assert.ok(request.messages.every(({ role }) => role === "user" || role === "assistant"));
+    }
+  }
+
+  const empty = runCLI([answer("完成")], ["agent", "--system", "", prompt], env, undefined, workdir);
+  assert.equal(empty.status, 0, empty.stderr);
+  assert.equal(empty.requests[0].system, "");
+});
+
+test("Agent commands are local and rule changes take effect on the next task", (t) => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "jackcli-s18-")));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const cwd = join(base, "test");
+  mkdirSync(cwd);
+  mkdirSync(join(base, ".jackcli"));
+  writeFileSync(join(base, "package.json"), "{}");
+  writeFileSync(join(base, "RULES.md"), "fixture project rule");
+  writeFileSync(join(base, ".jackcli", "RULES.md"), "fixture global rule");
+  const env = { MOCK_CONFIG_HOME: base, JACKCLI_SYSTEM_PROMPT: undefined };
+
+  const readOnly = runCLI([], ["agent", "--read-only"], env, "/init\n/rules\nexit\n", cwd);
+  assert.equal(readOnly.status, 0, readOnly.stderr);
+  assert.equal(readOnly.requests.length, 0);
+  assert.match(readOnly.stderr, /只读模式下无法创建[\s\S]*已加载 2 个文件/);
+  assert.deepEqual(readdirSync(cwd), []);
+
+  const result = runCLI([
+    { stop_reason: "tool_use", content: [
+      toolUse("write", "file_write", { path: "RULES.md", content: "fixture updated local rule" }),
+    ] },
+    answer("first"),
+    answer("second"),
+  ], ["agent"], env, "/init\n/init\n/rules\n/prompt\n/prompt full\nfirst\nsecond\nexit\n", cwd);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /已创建规则文件[\s\S]*RULES.md 已存在[\s\S]*已加载 3 个文件/);
+  assert.match(result.stderr, /Global · .*\.jackcli\/RULES.md[\s\S]*Project · .*\/RULES.md[\s\S]*Local · .*test\/RULES.md/);
+  assert.match(result.stderr, /rules · \d+ 字符 · 动态[\s\S]*缓存标记 · ephemeral[\s\S]*__DYNAMIC_BOUNDARY__[\s\S]*## Project Rules[\s\S]*### Local Rules/);
+  assert.equal(result.requests.length, 3);
+  assert.deepEqual(result.requests[0].messages, [{ role: "user", content: "first" }]);
+  assert.match(result.requests[0].system[1].text, /Local takes precedence over Project[\s\S]*fixture global rule[\s\S]*fixture project rule[\s\S]*### Local Rules[\s\S]*## 项目简介/);
+  assert.deepEqual(result.requests[1].system, result.requests[0].system);
+  assert.deepEqual(result.requests[2].system[0], result.requests[0].system[0]);
+  assert.match(result.requests[2].system[1].text, /fixture updated local rule/);
+  assert.doesNotMatch(result.requests[2].system[1].text, /## 项目简介/);
+
+  const custom = runCLI([answer("done")], ["agent", "--system", "custom"], env, "/rules\nask\nexit\n", cwd);
+  assert.equal(custom.status, 0, custom.stderr);
+  assert.match(custom.stderr, /自定义系统提示词已启用/);
+  assert.deepEqual(custom.requests.map(({ system }) => system), ["custom"]);
 });
 
 test("chat /history reports text sizes without sending the command to the model", () => {
@@ -172,7 +255,7 @@ test("agent sends the full assistant turn and ordered tool results back to the m
   for (const request of result.requests) {
     assert.equal(request.model, "test-model");
     assert.equal(request.system, "test-system");
-    assert.deepEqual(request.tools.map(({ name }) => name), ["get_working_directory", "read_file", "bash", "file_write", "file_edit", "glob", "grep"]);
+    assert.deepEqual(request.tools.map(({ name }) => name), ["bash", "file_edit", "file_write", "get_working_directory", "glob", "grep", "read_file"]);
   }
   const firstResults = [initial, { role: "assistant", content }, {
     role: "user",

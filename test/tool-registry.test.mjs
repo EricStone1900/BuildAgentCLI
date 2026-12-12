@@ -177,7 +177,7 @@ test("tool registry rejects duplicate names", () => {
   assert.throws(() => new ToolRegistry([writable, writable], { readOnly: true }), /工具重复注册：bash/);
 });
 
-test("registry uses the enabled tool order for lookup, groups, and API declarations", () => {
+test("registry preserves registration order and sorts API declarations by name", () => {
   const readOnlyNames = ["get_working_directory", "read_file", "glob", "grep"];
   const writableNames = ["bash", "file_write", "file_edit"];
   const names = (tools) => tools.map(({ name }) => name);
@@ -189,7 +189,11 @@ test("registry uses the enabled tool order for lookup, groups, and API declarati
   assert.deepEqual(names(restricted.getAll()), readOnlyNames);
   assert.deepEqual(names(restricted.getReadOnly()), readOnlyNames);
   assert.deepEqual(restricted.getWritable(), []);
-  assert.deepEqual(names(restricted.toApiTools()), readOnlyNames);
+  assert.deepEqual(names(restricted.toApiTools()), [...readOnlyNames].sort());
+  const reversed = new ToolRegistry(full.getAll().reverse());
+  assert.deepEqual(reversed.toApiTools(), full.toApiTools());
+  assert.deepEqual(new Agent({}, reversed, "/workspace").getSystemPrompt().sections[1],
+    new Agent({}, full, "/workspace").getSystemPrompt().sections[1]);
   assert.equal(restricted.get("file_edit"), undefined);
   assert.equal(restricted.get("grep"), full.get("grep"));
 
