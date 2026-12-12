@@ -4,7 +4,7 @@ import type { AgentMessage } from "./messages.js";
 export type AgentOutput =
   | StreamEvent
   | { type: "stream_start" }
-  | { type: "text_delta" | "text_done" | "retry" | "usage_delta" | "usage" | "stats"; content: string }
+  | { type: "text_delta" | "text_done" | "retry" | "usage_delta" | "usage" | "stats" | "compact_status" | "budget_status"; content: string }
   | { type: "parallel_info"; total: number }
   | { type: "tool_progress"; toolUseId: string; completed: number; total: number }
   | { type: "sibling_abort"; cancelled: number }

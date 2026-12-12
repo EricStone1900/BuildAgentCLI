@@ -65,7 +65,7 @@ export class SearchResults {
   constructor(private readonly limit: number) {}
 
   add(line: string): boolean {
-    if (this.lines.length >= this.limit || this.length + line.length + 1 > 8_000) {
+    if (this.lines.length >= this.limit || this.length + line.length + 1 > 1024 * 1024) {
       this.truncated = true;
       return false;
     }

@@ -103,9 +103,9 @@ test("glob and grep label results when their limits are reached", async (t) => {
   const grep = await registry.execute(makeCall("grep", { pattern: "^x", path: "many.log" }), { cwd });
   assert.match(grep.content, /^返回 500 条匹配行（结果已截断）/);
   const long = await registry.execute(makeCall("grep", { pattern: "needle", path: "long.log" }), { cwd });
-  assert.match(long.content, /结果已截断/);
+  assert.doesNotMatch(long.content, /结果已截断/);
   assert.match(long.content, /needle/);
-  assert.ok(long.content.length < 10_000);
+  assert.ok(long.content.length > 10_000);
 });
 
 test("grep cancellation terminates the regex worker and glob honors cancellation", async (t) => {
@@ -128,9 +128,7 @@ test("grep cancellation terminates the regex worker and glob honors cancellation
 });
 
 test("agent advertises and calls an injected tool once even when the next model request retries", async (t) => {
-  const notice = "\n[内容已截断，原始长度 10002 字符]";
-  const prefix = "x".repeat(10_000 - notice.length - 1);
-  const output = prefix + "😀" + "x".repeat(10_002 - prefix.length - 2);
+  const output = "x".repeat(10_000) + "😀";
   const controller = new AbortController();
   const cwd = tmpdir();
   const call = t.mock.fn(async () => output);
@@ -161,7 +159,7 @@ test("agent advertises and calls an injected tool once even when the next model 
   assert.deepEqual(requests[1], requests[2]);
   assert.deepEqual(requests[2].messages.at(-1), {
     role: "user",
-    content: [{ type: "tool_result", tool_use_id: "call_1", content: prefix + notice }],
+    content: [{ type: "tool_result", tool_use_id: "call_1", content: output }],
   });
 });
 
@@ -717,4 +715,113 @@ test("Agent rejects duplicate or missing tool-use IDs before executing any tool"
     await assert.rejects(agent.run("检查"), error);
     assert.equal(executions, 0);
   }
+});
+
+const { ContextManager } = await import("../src/agent/context/context-manager.ts");
+const { ContentReplacementState } = await import("../src/agent/context/tool-result-budget.ts");
+const { estimate, thresholds } = await import("../src/agent/context/token-estimator.ts");
+const { microcompact } = await import("../src/agent/context/micro-compact.ts");
+const resultBlock = (tool_use_id, content) => ({ type: "tool_result", tool_use_id, content });
+
+test("context thresholds reserve output and UTF-8 estimates include tool input", () => {
+  assert.deepEqual(thresholds(200000, 13000, 16384), { auto: 170616, micro: 119431 });
+  assert.throws(() => thresholds(100, 50, 50));
+  assert.ok(estimate("中文") > estimate("ab"));
+  assert.ok(estimate(makeCall("bash", { command: "a".repeat(300) })) > 100);
+});
+
+test("microcompact keeps recent, failed and writable results and never mutates rollback history", () => {
+  const calls = ["file_edit", "grep", "bash", ...Array(5).fill("read_file")].map((name, i) =>
+    ({ ...makeCall(name), id: String(i) }));
+  const blocks = calls.map(({ id }) => ({ ...resultBlock(id, "长".repeat(100)), is_error: id === "2" }));
+  const messages = [{ type: "assistant", content: calls }, { type: "tool_result", content: blocks }];
+  const next = microcompact(messages, 5);
+  assert.match(next[1].content[1].content, /微压缩/);
+  assert.equal(blocks[1].content.length, 100);
+  blocks.forEach((item, i) => { if (i !== 1) assert.equal(next[1].content[i], item); });
+  assert.deepEqual(microcompact(next, 5), next);
+});
+
+test("empty and truncated summaries open a shared breaker, abort does not count", async () => {
+  const manager = new ContextManager({ ...DEFAULT_CONFIG, contextWindowTokens: 30000 }, 16384);
+  const history = [{ type: "user", content: "旧".repeat(3000) }, { type: "assistant", content: [] },
+    { type: "user", content: "新任务" }];
+  let calls = 0;
+  const client = { completeMessage: async () => ++calls === 1 ? { ...answer, content: [] } :
+    { ...answer, stop_reason: "max_tokens" } };
+  await assert.rejects(manager.prepare(history, 0, client, {}, false, AbortSignal.abort()));
+  assert.equal(manager.state.consecutiveFailures, 0);
+  for (let i = 0; i < 4; i++) assert.deepEqual(await manager.prepare(history, 0, client, {}, false), history);
+  await assert.rejects(manager.prepare(history, 0, client, {}, true), /上下文/);
+  assert.equal(calls, 3);
+  assert.equal(manager.state.open, true);
+});
+
+test("budget persists largest first with Unicode preview and stable replay, independent of reused IDs", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "jackcli-store-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const state = new ContentReplacementState();
+  state.storage.directory = dir;
+  const config = { ...DEFAULT_CONFIG, toolResultBudgetChars: 10000 };
+  const big = "😀".repeat(8000);
+  const results = [resultBlock("small", "x".repeat(4000)), resultBlock("../unsafe", big)];
+  const processGroup = (group) => state.apply(group, config, () => {});
+  const output = await processGroup(results);
+  assert.equal(output[0], results[0]);
+  assert.ok(output[1].content.includes("😀".repeat(2000)));
+  assert.ok(!output[1].content.includes("😀".repeat(2001)));
+  assert.deepEqual(await processGroup(results), output);
+  assert.deepEqual(await processGroup(output), output);
+  assert.equal(readdirSync(dir).length, 1);
+  assert.equal(readFileSync(join(dir, readdirSync(dir)[0]), "utf8"), big);
+  assert.equal((await processGroup([resultBlock("../unsafe", "新")]))[0].content, "新");
+  const [single] = await state.apply([resultBlock("b", "x".repeat(50001))], DEFAULT_CONFIG, () => {});
+  assert.match(single.content, /persisted_tool_result/);
+  assert.equal(state.storage.count, 2);
+});
+
+test("storage failures degrade to bounded output and do not claim a file exists", async () => {
+  const state = new ContentReplacementState();
+  state.storage.persist = async () => { throw new Error("disk full"); };
+  const output = await state.apply([resultBlock("a", "x".repeat(50001))], DEFAULT_CONFIG, () => {});
+  assert.match(output[0].content, /持久化失败/);
+  assert.doesNotMatch(output[0].content, /persisted_tool_result/);
+});
+
+test("read_file can resume a Unicode page at the reported byte offset", async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), "jackcli-page-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  writeFileSync(join(cwd, "f"), "甲😀乙");
+  const read = (offset) => createToolRegistry(DEFAULT_CONFIG).execute(
+    makeCall("read_file", { path: "f", offset, limit: 5 }), { cwd });
+  assert.match((await read(0)).content, /^甲\n.*offset=3/);
+  assert.match((await read(3)).content, /^😀\n.*offset=7/);
+  assert.equal((await read(7)).content, "乙");
+  assert.equal((await read(-1)).is_error, true);
+});
+
+test("many small results respect a tight group cap and preserve all IDs", async (t) => {
+  const state = new ContentReplacementState();
+  const dir = mkdtempSync(join(tmpdir(), "jackcli-tight-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  state.storage.directory = dir;
+  const results = Array.from({ length: 12 }, (_, i) => resultBlock(String(i), "x".repeat(1000)));
+  const output = await state.apply(results, { ...DEFAULT_CONFIG, toolResultBudgetChars: 5000 }, () => {});
+  assert.ok(output.reduce((total, item) => total + item.content.length, 0) <= 5000);
+  assert.deepEqual(output.map((item) => item.tool_use_id), results.map((item) => item.tool_use_id));
+  assert.ok(state.storage.count > 0);
+});
+
+test("successful long-task compression resets failures and preserves the final exchange", async () => {
+  const manager = new ContextManager({ ...DEFAULT_CONFIG, contextWindowTokens: 30000 }, 16384);
+  const pair = (id) => [
+    { type: "assistant", content: [{ ...makeCall("read_file"), id }] },
+    { type: "tool_result", content: [resultBlock(id, "内容".repeat(400))] },
+  ];
+  const messages = [{ type: "user", content: "继续任务" }, ...pair("first"), ...pair("last")];
+  manager.state.consecutiveFailures = 2;
+  const next = await manager.prepare(messages, 0, { completeMessage: async () => answer }, {}, false);
+  assert.equal(next[0].type, "compact_boundary");
+  assert.deepEqual(next.slice(2), [messages[0], ...pair("last")]);
+  assert.equal(manager.state.consecutiveFailures, 0);
 });

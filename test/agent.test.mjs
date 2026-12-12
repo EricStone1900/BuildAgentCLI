@@ -413,7 +413,7 @@ test("agent reports unknown tools and invalid inputs as tool results", () => {
   ]);
 });
 
-test("agent keeps every tool result when multiple outputs exhaust the batch budget", (t) => {
+test("agent keeps every tool result when multiple outputs fit the new budget", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "jackcli-budget-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const path = join(dir, "output.txt");
@@ -431,10 +431,9 @@ test("agent keeps every tool result when multiple outputs exhaust the batch budg
   assert.equal(role, "user");
   assert.deepEqual(content.map((block) => block.tool_use_id), calls.map((call) => call.id));
   assert.equal(content[0].content, output);
-  assert.equal(content[1].content.length, 4_000);
-  assert.match(content[1].content, /^x+\n\[内容已截断，原始长度 6000 字符\]$/);
-  assert.equal(content[2].content, "[本轮工具输出预算已用完]");
-  assert.equal(content[3].content, "[本轮工具输出预算已用完]");
+  assert.equal(content[1].content, output);
+  assert.equal(content[2].content, output);
+  assert.match(content[3].content, /未知工具/);
   assert.equal(content[3].is_error, true);
   assert.match(result.stderr, /工具结果 › first · x{200}…\n/);
   assert.doesNotMatch(result.stderr, /x{201}/);
@@ -611,4 +610,82 @@ test("malformed tool JSON triggers one fallback and executes only the confirmed 
   assert.doesNotMatch(result.stderr, /discarded/);
   assert.equal(result.requests[2].messages.at(-1).content[0].tool_use_id, "confirmed");
   assert.match(result.stderr, /会话累计 · 输入 18 tokens \| 输出 7 tokens/);
+});
+
+test("auto compact preserves the active prompt, bills the summary and exposes local state", () => {
+  const result = runCLI([answer("旧回复".repeat(3000)), answer("已检查文件"), answer("完成")],
+    ["agent", "--max-turns", "1"], { JACKCLI_CONTEXT_WINDOW_TOKENS: "34000" },
+    "/context\n旧任务\n继续\n/context\n/history\n/cost\nexit\n");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.requests.length, 3);
+  const [, summary, main] = result.requests;
+  assert.equal(summary.tools, undefined);
+  assert.equal(summary.thinking.type, "disabled");
+  assert.equal(summary.max_tokens, 8192);
+  assert.equal(summary.stream, undefined);
+  assert.match(summary.messages[0].content, /旧回复/);
+  assert.match(main.messages[0].content, /已检查文件/);
+  assert.deepEqual(main.messages.at(-1), { role: "user", content: "继续" });
+  assert.match(result.stderr, /compact_boundary/);
+  assert.match(result.stderr, /摘要压缩 1 次/);
+  assert.match(result.stderr, /已返回用量的 API 请求 3 次/);
+  assert.doesNotMatch(result.stdout, /已检查文件/);
+});
+
+for (const [name, failure] of [
+  ["HTTP", { status: 400, message: "prompt is too long" }],
+  ["SSE", { events: [{ type: "error", error: { type: "invalid_request_error", message: "prompt_too_long" } }] }],
+]) {
+  test(`${name} prompt overflow retries only the model and preserves tool pairs`, () => {
+    const result = runCLI([
+      answer("旧回答".repeat(300)), { stop_reason: "tool_use", content: [toolUse("a")] },
+      failure, answer("摘要"), answer("成功"),
+    ], ["agent", "--max-turns", "2"], {}, "旧任务\n新任务\nexit\n");
+    assert.equal(result.requests.length, 5, result.stderr);
+    assert.match(result.stdout, /成功/);
+    assert.match(result.stderr, /响应式压缩/);
+    assert.equal(result.stderr.match(/工具调用 ›/g).length, 1);
+    const messages = result.requests.at(-1).messages;
+    assert.match(messages[0].content, /摘要/);
+    assert.equal(messages.at(-3).content, "新任务");
+    assert.equal(messages.at(-2).content[0].id, "a");
+    assert.equal(messages.at(-1).content[0].tool_use_id, "a");
+  });
+}
+
+test("repeated overflow stops after one replay and rolls back the compacted working history", () => {
+  const failure = { status: 400, message: "context_length_exceeded" };
+  const result = runCLI([answer("旧回答".repeat(300)), failure, answer("摘要"), failure, answer("恢复")],
+    ["agent"], {}, "旧任务\n新任务\n/history\n恢复\nexit\n");
+  assert.equal(result.requests.length, 5);
+  assert.match(result.stderr, /消息历史 · 2 条/);
+  assert.deepEqual(result.requests.at(-1).messages.map((m) => m.content).filter((x) => typeof x === "string"),
+    ["旧任务", "恢复"]);
+});
+
+test("overflow on the first tool group can persist its result without a second tool execution", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "jackcli-emergency-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "source.txt");
+  writeFileSync(path, "y".repeat(12000));
+  const result = runCLI([
+    { stop_reason: "tool_use", content: [toolUse("r", "read_file", { path })] },
+    { status: 400, message: "prompt is too long" }, answer("成功"),
+  ], ["agent", "--read-only", prompt], { MOCK_CONFIG_HOME: dir });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.requests.length, 3);
+  assert.equal(result.requests[1].messages.at(-1).content[0].content.length, 12000);
+  assert.match(result.requests[2].messages.at(-1).content[0].content, /persisted_tool_result/);
+  assert.equal(result.stderr.match(/工具调用 ›/g).length, 1);
+  assert.equal(result.stdout, "成功\n");
+});
+
+test("a rejected summary retries with less history and then resumes the main request", () => {
+  const result = runCLI([answer("历史".repeat(3000)), { status: 400, message: "prompt_too_long" },
+    answer("摘要"), answer("完成")], ["agent"], { JACKCLI_CONTEXT_WINDOW_TOKENS: "34000" },
+    "过去的目标\n继续\nexit\n");
+  const [, first, second, main] = result.requests;
+  assert.ok(first.messages[0].content.length > second.messages[0].content.length);
+  assert.match(second.messages[0].content, /过去的目标/);
+  assert.match(main.messages[0].content, /摘要/);
 });

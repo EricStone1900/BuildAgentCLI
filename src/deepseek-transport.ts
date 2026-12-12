@@ -1,3 +1,4 @@
+import { isPromptTooLong, PromptTooLongError } from "./agent/context/reactive-compact.js";
 import Anthropic from "@anthropic-ai/sdk";
 import { readStream, emitThinking } from "./streaming/stream-handler.js";
 import { StreamFailure } from "./streaming/watchdog.js";
@@ -44,6 +45,7 @@ export function createTransport(
       return await withRetry(execute, signal, onRetry);
     } catch (error) {
       signal?.throwIfAborted();
+      if (isPromptTooLong(error instanceof StreamFailure ? error.cause : error)) throw new PromptTooLongError();
       if (error instanceof Anthropic.APIConnectionTimeoutError) {
         throw new Error("DeepSeek 请求超时，请重试。");
       }
@@ -66,9 +68,13 @@ export function createTransport(
     messages: Anthropic.MessageParam[],
     signal?: AbortSignal,
     tools?: Anthropic.Tool[],
-    { onUsage, onRetry, systemPrompt: requestPrompt }: RequestOptions = defaults,
+    { onUsage, onRetry, systemPrompt: requestPrompt, summaryMaxTokens }: RequestOptions = defaults,
   ): Promise<Anthropic.Message> {
     const params = requestParams(messages, tools, requestPrompt);
+    if (summaryMaxTokens) {
+      params.max_tokens = summaryMaxTokens;
+      params.thinking = { type: "disabled" };
+    }
     const response = await request(() => client.messages.create(params, { signal }), signal, onRetry);
     if (response.usage) {
       cost.record(getTokenUsage(response));

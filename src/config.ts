@@ -6,6 +6,11 @@ export type AppConfig = {
   model: string;
   systemPrompt: string | undefined;
   maxTurns: number;
+  contextWindowTokens: number;
+  autoCompactBuffer: number;
+  microCompactKeepRecent: number;
+  toolResultMaxChars: number;
+  toolResultBudgetChars: number;
   shellTimeoutMs: number;
   shellMaxOutputBytes: number;
 };
@@ -15,6 +20,11 @@ export const DEFAULT_CONFIG: Readonly<AppConfig> = {
   model: "deepseek-flash",
   systemPrompt: undefined,
   maxTurns: 10,
+  contextWindowTokens: 200_000,
+  autoCompactBuffer: 13_000,
+  microCompactKeepRecent: 5,
+  toolResultMaxChars: 50_000,
+  toolResultBudgetChars: 200_000,
   shellTimeoutMs: 30_000,
   shellMaxOutputBytes: 1024 * 1024,
 };
@@ -32,7 +42,7 @@ function integer(value: unknown, maximum = Number.MAX_SAFE_INTEGER): number {
   return value;
 }
 
-const fields: { [Key in keyof AppConfig]: { env: string; flag: string; parse: (value: unknown) => AppConfig[Key]; numeric?: true } } = {
+const fields: { [Key in keyof AppConfig]: { env: string; flag?: string; parse: (value: unknown) => AppConfig[Key]; numeric?: true } } = {
   model: {
     env: "MODEL_NAME", flag: "--model",
     parse(value: unknown) {
@@ -50,6 +60,11 @@ const fields: { [Key in keyof AppConfig]: { env: string; flag: string; parse: (v
     },
   },
   maxTurns: { env: "JACKCLI_MAX_TURNS", flag: "--max-turns", parse: (value: unknown) => integer(value), numeric: true },
+  contextWindowTokens: { env: "JACKCLI_CONTEXT_WINDOW_TOKENS", parse: (value: unknown) => integer(value), numeric: true },
+  autoCompactBuffer: { env: "JACKCLI_AUTO_COMPACT_BUFFER", parse: (value: unknown) => integer(value), numeric: true },
+  microCompactKeepRecent: { env: "JACKCLI_MICRO_COMPACT_KEEP_RECENT", parse: (value: unknown) => integer(value), numeric: true },
+  toolResultMaxChars: { env: "JACKCLI_TOOL_RESULT_MAX_CHARS", parse: (value: unknown) => integer(value), numeric: true },
+  toolResultBudgetChars: { env: "JACKCLI_TOOL_RESULT_BUDGET_CHARS", parse: (value: unknown) => integer(value), numeric: true },
   shellTimeoutMs: {
     env: "JACKCLI_SHELL_TIMEOUT_MS", flag: "--timeout",
     parse: (value: unknown) => integer(value, MAX_SHELL_TIMEOUT_MS), numeric: true,

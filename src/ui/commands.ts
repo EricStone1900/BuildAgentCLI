@@ -17,6 +17,7 @@ export function createCommandRouter(queries: ReadonlyMap<string, () => string | 
   ];
   const descriptions = new Map([
     ["/tools", "查看可用工具与读写权限"],
+    ["/context", "查看上下文占用、压缩与熔断状态"],
     ["/history", "查看模型上下文结构"],
     ["/config", "查看当前配置及来源"],
     ["/cost", "查看会话用量与成本"],

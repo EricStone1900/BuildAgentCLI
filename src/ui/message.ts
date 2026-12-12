@@ -29,6 +29,9 @@ export function messageFromOutput(output: AgentOutput): MessageContent | undefin
     case "tool_progress":
       // The UI has already received the individual events in execution order.
       return;
+    case "compact_status":
+    case "budget_status":
+      return { type: "system", content: output.content };
     case "stats":
       return { type: "usage", content: output.content };
     case "text_done":

@@ -29,6 +29,7 @@ export function toChatReply(response: Anthropic.Message): ChatReply {
 export type SystemPromptInput = string | Anthropic.TextBlockParam[];
 
 export type RequestOptions = {
+  summaryMaxTokens?: number;
   onUsage?: (cost: CostTracker) => void;
   onRetry?: (message: string) => void;
   systemPrompt?: SystemPromptInput;

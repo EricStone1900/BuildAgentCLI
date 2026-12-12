@@ -68,6 +68,11 @@ npm run benchmark:startup -- --samples 20 --baseline /path/to/baseline/dist/cli.
 | `model` | `-m, --model` | `MODEL_NAME` | `deepseek-flash` |
 | `systemPrompt` | `-s, --system` | `JACKCLI_SYSTEM_PROMPT` | 未设置 |
 | `maxTurns` | `agent --max-turns` | `JACKCLI_MAX_TURNS` | 10 |
+| `contextWindowTokens` | — | `JACKCLI_CONTEXT_WINDOW_TOKENS` | 200,000 |
+| `autoCompactBuffer` | — | `JACKCLI_AUTO_COMPACT_BUFFER` | 13,000 |
+| `microCompactKeepRecent` | — | `JACKCLI_MICRO_COMPACT_KEEP_RECENT` | 5 |
+| `toolResultMaxChars` | — | `JACKCLI_TOOL_RESULT_MAX_CHARS` | 50,000 |
+| `toolResultBudgetChars` | — | `JACKCLI_TOOL_RESULT_BUDGET_CHARS` | 200,000 |
 | `shellTimeoutMs` | `exec -t, --timeout` | `JACKCLI_SHELL_TIMEOUT_MS` | 30,000 毫秒 |
 | `shellMaxOutputBytes` | `exec --max-output-bytes` | `JACKCLI_SHELL_MAX_OUTPUT_BYTES` | stdout、stderr 各 1 MiB |
 
@@ -135,7 +140,7 @@ jackcli agent --read-only "用 grep 找到 src 里的 TODO"
 ```
 
 - `get_working_directory` 获取当前工作目录的绝对路径。
-- `read_file` 读取本地 UTF-8 文本，接受绝对路径或相对于当前目录的路径，最多返回 10,000 字节。返回的内容会发送给 DeepSeek。
+- `read_file` 读取本地 UTF-8 文本，接受绝对路径或相对于当前目录的路径，每次最多读取 1 MiB。可用 `offset` 和 `limit` 按 UTF-8 字节分页，起点须在字符边界，页长范围 4 到 1,048,576。截断提示会给出下一页的起点。读取持久化结果时可用 `limit: 8000` 分页，避免再次产生大预览。
 - `file_write` 接收工作目录内的相对 `path` 和完整的 UTF-8 文本 `content`。它会创建缺失的父目录，通过原子替换创建或覆盖普通文件，并拒绝包含 `..` 的路径段和符号链接。
 - `file_edit` 接收相对 `path`、`old_string` 和 `new_string`，在已有文件中精确替换唯一匹配的片段。找不到时回传带行号的短预览，多处匹配时提示增加上下文。单点修改用 `file_edit`，新建或生成整个文件用 `file_write`。
 - `glob` 用 `pattern` 匹配文件路径，例如 `**/*.ts`。可用相对 `path` 限定搜索目录。
@@ -153,7 +158,25 @@ JACKCLI_SHELL_TIMEOUT_MS=5000 JACKCLI_SHELL_MAX_OUTPUT_BYTES=4096 \
   jackcli agent "请用 bash 工具执行 ls -1，并总结当前目录的文件"
 ```
 
-执行器先按字节限制捕获的 shell 输出。Agent 在回传所有工具结果时还会应用字符预算，单条结果与同一轮的工具输出总量均以 10,000 字符为上限。超出时会截断内容，预算用完后为后续调用回传简短提示。单次任务、管道输入和重定向使用纯文本输出，最终回答写入 stdout，对话记录、工具摘要和累计用量写入 stderr。
+### 上下文管理
+
+交互式 Agent 输入 `/context` 可在本地查看占用估算、阈值、压缩次数、节省量、持久化次数和熔断状态。`/history` 显示当前模型消息结构，历史摘要标有 `compact_boundary`。终端保留已经显示的对话。普通 `chat` 和 `ask` 不生成历史摘要。
+
+每次请求前，Agent 将系统提示词、工具声明及消息（含工具参数）序列化，以约 3 个 UTF-8 字节为一个 token 估算，并参考最近一次实际输入用量补足低估。窗口是本地管理预算，请按模型调整。窗口必须大于输出预留与安全缓冲区之和。默认思考模式下，200,000 减去 16,384 和 13,000 后得到自动压缩阈值 170,616。关闭思考时只预留 1,024 个输出 token。
+
+1. 到达阈值的 70% 后，本地微压缩保留最近 5 个可清理结果，缩短更早的 `read_file`、`bash`、`grep` 和 `glob` 成功输出，保留工具 ID、错误及磁盘引用。
+2. 仍达到阈值时，向相同模型请求结构化摘要，保留当前指令及近期完整工具交换。摘要可能省略细节，必要时请重新读取文件。摘要请求不调用工具，费用计入 `/cost`，不占用 `maxTurns`。
+3. 服务端明确报告输入过长时，进一步缩短工具结果和历史，最多重发一次当前模型请求。若摘要请求也过长，缩减其输入后最多再试一次。若无法释放空间，请缩短输入或重启会话。
+
+空摘要、未完成的摘要和无节省的摘要都会被丢弃。连续三次压缩失败后，本会话停止模型摘要请求，本地清理继续生效。压缩成功清零失败计数，取消不计失败。任务失败时恢复此前模型历史，已执行的工具操作及 API 费用仍然保留。
+
+### 大工具输出
+
+在工具自身的捕获限制内，单项超过 50,000 字符时，Agent 将该项结果写入磁盘，给模型返回路径、总字符数和前 2,000 个 Unicode 码点的预览。同一次模型回复的所有工具结果共用 200,000 字符预算，按结果从大到小替换，预览也计入预算。极小预算或紧急压缩时预览会进一步缩短。重复发送复用已确定的内容和路径，避免无故改变缓存前缀。发生压缩后前缀可能变化。
+
+文件按会话存放在 `~/.jackcli/sessions/<会话 ID>/tool-results/`。首次需要时创建，目录权限为 0700，文件权限为 0600。只读模式也会使用这个用户目录。**结果可能包含敏感数据，退出后仍保留在磁盘。** 不再需要时可手动删除对应会话目录。写入失败时会提示并截断输出。Shell 捕获、搜索条数和文件分页的限制仍然生效，持久化仅保存工具实际返回的内容。
+
+单次任务、管道输入和重定向使用纯文本输出，最终回答写入 stdout，对话记录、工具摘要和累计用量写入 stderr。
 
 ## 执行本地命令
 

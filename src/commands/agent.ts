@@ -33,7 +33,7 @@ export async function runAgentCommand(
   const client = createDeepSeekClient({ model, thinking, apiKey: config.apiKey });
   const registry = createToolRegistry(config.values, { readOnly });
   profileCheckpoint("tools_registered");
-  const agent = new Agent(client, registry, cwd, maxTurns, systemPrompt);
+  const agent = new Agent(client, registry, cwd, maxTurns, systemPrompt, config.values, thinking);
   if (!prompt) {
     const tools = registry.getSortedTools();
     const describeHistory = () => agent.describeHistory();
@@ -46,6 +46,7 @@ export async function runAgentCommand(
     ].join("\n");
     const commands = new Map<string, () => string | Promise<string>>([
       ["/history", describeHistory],
+      ["/context", () => agent.describeContext()],
       ["/config", describeConfig],
       ["/cost", describeCost],
       ["/tools", describeTools],

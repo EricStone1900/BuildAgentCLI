@@ -1,10 +1,12 @@
-import { toChatReply, type createDeepSeekClient, type SystemPromptInput } from "../deepseek.js";
+import { ContextManager, type AgentClient } from "./context/context-manager.js";
+import { estimate } from "./context/token-estimator.js";
+import { isPromptTooLong } from "./context/reactive-compact.js";
+import { toChatReply, type RequestOptions, type SystemPromptInput } from "../deepseek.js";
 import { getTokenUsage } from "../cost.js";
 import { DEFAULT_CONFIG } from "../config.js";
 import { formatHistory } from "../history.js";
 import {
   formatConversationStats,
-  limitToolResults,
   toApiMessages,
   type AgentMessage,
 } from "./messages.js";
@@ -15,16 +17,34 @@ import { buildSystemPrompt, sectionsToString, splitPromptForCache, type SystemPr
 import { describeRules, loadRules } from "./rules.js";
 
 export class Agent {
-  private readonly history: AgentMessage[] = [];
+  private readonly context: ContextManager;
+  private history: AgentMessage[] = [];
   private running = false;
 
   constructor(
-    private readonly client: Pick<ReturnType<typeof createDeepSeekClient>, "streamMessage">,
+    private readonly client: AgentClient,
     private readonly toolRegistry: ToolRegistry,
     private readonly cwd: string,
     private readonly maxTurns = DEFAULT_CONFIG.maxTurns,
     private readonly customSystemPrompt?: string,
-  ) {}
+    config = DEFAULT_CONFIG,
+    thinking = true,
+  ) {
+    this.context = new ContextManager(config, thinking ? 16384 : 1024);
+  }
+
+  async describeContext() {
+    const prompt = await this.getSystemPrompt();
+    return this.context.describe(this.history, estimate(this.requestPrompt(prompt)) + estimate(this.toolRegistry.toApiTools()));
+  }
+
+  private requestPrompt({ text, sections }: SystemPrompt): SystemPromptInput {
+    return sections ? splitPromptForCache(sections).map(({ text, cacheScope }) => ({
+      type: "text",
+      text,
+      ...(cacheScope ? { cache_control: { type: cacheScope } } : {}),
+    })) : text;
+  }
 
   describeHistory(): string {
     return formatHistory(this.history);
@@ -51,42 +71,55 @@ export class Agent {
   async run(prompt: string, signal?: AbortSignal, onOutput?: OnOutput): Promise<string> {
     if (this.running) throw new Error("Agent 正在处理另一项任务。");
     this.running = true;
-    const start = this.history.length;
-    this.history.push({ type: "user", role: "user", content: prompt, timestamp: Date.now() });
+    const currentRun: AgentMessage[] = [{ type: "user", role: "user", content: prompt, timestamp: Date.now() }];
+    let history = [...this.history, ...currentRun];
     let turns = 0;
     let completed = false;
 
     try {
       const tools = this.toolRegistry.toApiTools();
-      const { text, sections } = await this.getSystemPrompt();
-      const systemPrompt: SystemPromptInput = sections
-        ? splitPromptForCache(sections).map(({ text, cacheScope }) => ({
-          type: "text",
-          text,
-          ...(cacheScope ? { cache_control: { type: cacheScope } } : {}),
-        }))
-        : text;
-      while (turns < this.maxTurns) {
+      const systemPrompt = this.requestPrompt(await this.getSystemPrompt());
+      const overhead = estimate(systemPrompt) + estimate(tools);
+      const options: RequestOptions = {
+        onUsage: (cost) => onOutput?.({ type: "usage", content: cost.summary() }),
+        onRetry: (content) => onOutput?.({ type: "retry", content }),
+      };
+      const prepare = (reactive: boolean) =>
+        this.context.prepare(history, overhead, this.client, options, reactive, signal, onOutput);
+      const stream = () => {
         signal?.throwIfAborted();
-        turns++;
         onOutput?.({ type: "stream_start" });
-        const response = await this.client.streamMessage(toApiMessages(this.history), signal, tools, {
+        return this.client.streamMessage(toApiMessages(history), signal, tools, {
+          ...options,
           systemPrompt,
           onEvent: onOutput,
           onText: (content) => onOutput?.({ type: "text_delta", content }),
           onUsageDelta: (content) => onOutput?.({ type: "usage_delta", content }),
-          onUsage: (cost) => onOutput?.({ type: "usage", content: cost.summary() }),
-          onRetry: (content) => onOutput?.({ type: "retry", content }),
+        });
+      };
+      while (turns < this.maxTurns) {
+        signal?.throwIfAborted();
+        turns++;
+        history = await prepare(false);
+        const response = await stream().catch(async (error) => {
+          signal?.throwIfAborted();
+          if (!isPromptTooLong(error)) throw error;
+          onOutput?.({ type: "compact_status", content: "[响应式压缩] 输入超过上下文窗口，尝试恢复。" });
+          history = await prepare(true);
+          return stream();
         });
         const { content, stop_reason: stopReason } = response;
-        this.history.push({
+        const assistant: AgentMessage = {
           type: "assistant",
           role: "assistant",
           content,
           timestamp: Date.now(),
           usage: getTokenUsage(response),
           stopReason,
-        });
+        };
+        this.context.calibrate(assistant, assistant.usage.inputTokens, history, overhead);
+        history.push(assistant);
+        currentRun.push(assistant);
         signal?.throwIfAborted();
 
         if (stopReason === "max_tokens" || stopReason === "model_context_window_exceeded") {
@@ -114,20 +147,21 @@ export class Agent {
         for (const call of toolCalls) executor.addTool(call);
         const toolResults = await executor.executeAll();
 
-        this.history.push({
+        const group: AgentMessage = {
           type: "tool_result",
           role: "user",
-          content: limitToolResults(toolResults),
+          content: await this.context.budget.apply(toolResults, this.context.config,
+            (content) => onOutput?.({ type: "budget_status", content }), signal),
           timestamp: Date.now(),
-        });
+        };
+        history.push(group);
+        currentRun.push(group);
       }
 
       throw new Error(`Agent 已达到 ${this.maxTurns} 轮模型请求上限。`);
     } finally {
-      const currentRun = this.history.slice(start);
-      const stats = formatConversationStats(this.history);
-      // 未完成的请求可能留下无法配对的工具调用，不能带入下一次运行。
-      if (!completed) this.history.length = start;
+      const stats = formatConversationStats(history);
+      if (completed) this.history = history;
       this.running = false;
 
       onOutput?.({ type: "transcript", messages: currentRun });

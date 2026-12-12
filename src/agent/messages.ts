@@ -1,13 +1,12 @@
 import type Anthropic from "@anthropic-ai/sdk";
 import type { ChatReply } from "../deepseek.js";
 
-const TOOL_RESULT_LIMIT = 10_000;
-const TOOL_BATCH_LIMIT = 10_000;
 const TOOL_PREVIEW_LIMIT = 200;
 
 export type ToolResult = Anthropic.ToolResultBlockParam & { content: string };
 
 export type AgentMessage = { timestamp: number } & (
+  | { type: "compact_boundary"; role: "user"; content: string }
   | { type: "user"; role: "user"; content: string }
   | {
     type: "assistant";
@@ -29,32 +28,9 @@ function textPrefix(text: string, length: number): string {
   return text.slice(0, last >= 0xd800 && last <= 0xdbff ? length - 1 : length);
 }
 
-export function limitToolResults(results: ToolResult[]): ToolResult[] {
-  let remaining = TOOL_BATCH_LIMIT;
-
-  return results.map((result) => {
-    const { content } = result;
-    const limit = Math.min(remaining, TOOL_RESULT_LIMIT);
-    if (content.length <= limit) {
-      remaining -= content.length;
-      return result;
-    }
-
-    const notice = `\n[内容已截断，原始长度 ${content.length} 字符]`;
-    if (limit < notice.length) {
-      // Keep a result for every call even when the batch has no room for more output.
-      remaining = 0;
-      return { ...result, content: "[本轮工具输出预算已用完]" };
-    }
-
-    const truncated = textPrefix(content, limit - notice.length) + notice;
-    remaining -= truncated.length;
-    return { ...result, content: truncated };
-  });
-}
-
 export function formatMessage(message: AgentMessage): string {
   const time = new Date(message.timestamp).toLocaleTimeString("zh-CN", { hour12: false });
+  if (message.type === "compact_boundary") return `[${time}] 上下文摘要`;
   if (message.type === "user") return `[${time}] 用户 › ${message.content}`;
 
   if (message.type === "assistant") {
@@ -77,7 +53,7 @@ export function previewToolResult(content: string): string {
 }
 
 export function formatConversationStats(messages: AgentMessage[]): string {
-  const counts = { user: 0, assistant: 0, tool_result: 0 };
+  const counts = { compact_boundary: 0, user: 0, assistant: 0, tool_result: 0 };
   let toolResults = 0;
   let inputTokens = 0;
   let outputTokens = 0;

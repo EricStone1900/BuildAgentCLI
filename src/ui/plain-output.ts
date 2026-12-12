@@ -27,6 +27,8 @@ const onOutput: OnOutput = (event) => {
     case "fallback":
     case "retry":
     case "usage":
+    case "compact_status":
+    case "budget_status":
     case "stats":
       writeDiagnostic(event.content);
       break;

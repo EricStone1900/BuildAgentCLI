@@ -34,7 +34,7 @@ globalThis.fetch = async (url, options) => {
   }
 
   if (response?.status || response === undefined) {
-    return Response.json({ error: { message: "Mock request failed" } }, {
+    return Response.json({ error: { message: response?.message ?? "Mock request failed" } }, {
       status: response?.status ?? 500,
       headers: response?.headers,
     });
