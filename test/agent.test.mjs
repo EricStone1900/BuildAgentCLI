@@ -6,16 +6,17 @@ import { fileURLToPath } from "node:url";
 
 const cli = fileURLToPath(new URL("../dist/cli.mjs", import.meta.url));
 const cwd = realpathSync(fileURLToPath(new URL(".", import.meta.url)));
-const mock = new URL("./mock-deepseek.mjs", import.meta.url);
+const mock = new URL("./fixtures/mock-deepseek.mjs", import.meta.url);
 const prompt = "当前工作目录是什么？";
 const textBlock = (text) => ({ type: "text", text });
 const answer = (text) => ({ stop_reason: "end_turn", content: [textBlock(text)] });
 const toolUse = (id, name = "get_working_directory", input = {}) => ({ type: "tool_use", id, name, input });
 
-function runCLI(responses, args = ["agent", prompt], mockEnv = {}) {
+function runCLI(responses, args = ["agent", prompt], mockEnv = {}, input) {
   const result = spawnSync(process.execPath, ["--import", mock.href, cli, ...args], {
     cwd,
     encoding: "utf8",
+    input,
     env: { ...process.env, DS_API_KEY: "test-key", MOCK_DEEPSEEK_RESPONSES: JSON.stringify(responses), ...mockEnv },
     timeout: 10_000,
   });
@@ -27,6 +28,33 @@ function runCLI(responses, args = ["agent", prompt], mockEnv = {}) {
   const stderr = lines.filter((line) => !line.startsWith(requestPrefix)).join("\n");
   return { status: result.status, stdout: result.stdout, stderr, requests };
 }
+
+test("chat /history reports text sizes without sending the command to the model", () => {
+  const result = runCLI([answer("你好")], ["chat"], {}, "/history\n问\n/history\nexit\n");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "你好\n");
+  assert.deepEqual(result.requests.map((request) => request.messages), [[{ role: "user", content: "问" }]]);
+  assert.match(result.stderr, /\[消息历史 · 0 条\]/);
+  assert.match(result.stderr, /\[消息历史 · 2 条\]\n1\. role=user content=string size=3 B\n2\. role=assistant content=string size=6 B/);
+});
+
+test("interactive agent /history reports each content block type and its message size", () => {
+  const content = [textBlock("检查"), toolUse("cwd")];
+  const final = answer("完成");
+  const result = runCLI([{ stop_reason: "tool_use", content }, final], ["agent"], {}, "问\n/history\nexit\n");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "完成\n");
+  assert.equal(result.requests.length, 2);
+  const toolResults = result.requests[1].messages[2].content;
+  const jsonSize = (blocks) => Buffer.byteLength(JSON.stringify(blocks));
+  assert.ok(result.stderr.includes([
+    "[消息历史 · 4 条]",
+    "1. role=user content=string size=3 B",
+    `2. role=assistant content=array[text, tool_use] size=${jsonSize(content)} B`,
+    `3. role=user content=array[tool_result] size=${jsonSize(toolResults)} B`,
+    `4. role=assistant content=array[text] size=${jsonSize(final.content)} B`,
+  ].join("\n")), result.stderr);
+});
 
 test("agent can finish in one request", () => {
   const result = runCLI([answer("你好")]);

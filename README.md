@@ -30,6 +30,8 @@ jackcli --version
 
 在 `chat` 中输入 `exit` 或按 Ctrl+D 退出。对话历史保存在当前进程中，每轮会随问题一起发给 DeepSeek。回答写入 stdout，token 用量、停止原因和错误信息写入 stderr。
 
+在 `jackcli chat` 或无参数的 `jackcli agent` 中输入 `/history`，即可在 stderr 查看当前消息的 `role`、`content` 类型及 UTF-8 字节数。文本按原文计量，内容块数组按 JSON 序列化后的大小计量。查看历史不会发送模型请求。
+
 也可以运行 `npm start -- chat`。运行 `npm run typecheck` 可单独检查类型。
 
 ## 运行 Agent

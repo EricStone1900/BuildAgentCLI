@@ -1,5 +1,5 @@
 import type Anthropic from "@anthropic-ai/sdk";
-import type { ChatReply } from "./deepseek.js";
+import type { ChatReply } from "../deepseek.js";
 
 const TOOL_RESULT_LIMIT = 10_000;
 const TOOL_BATCH_LIMIT = 10_000;

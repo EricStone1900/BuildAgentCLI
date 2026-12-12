@@ -1,45 +1,25 @@
-import type Anthropic from "@anthropic-ai/sdk";
-import { getTokenUsage, toChatReply, type createDeepSeekClient } from "./deepseek.js";
+import { getTokenUsage, toChatReply, type createDeepSeekClient } from "../deepseek.js";
+import { formatHistory } from "../history.js";
 import {
   formatConversationStats,
   formatMessage,
   limitToolResults,
   toApiMessages,
   type AgentMessage,
-  type ToolResult,
 } from "./messages.js";
+import { runTool, tools } from "./tools.js";
 
 const MAX_TURNS = 10;
-const GET_WORKING_DIRECTORY = "get_working_directory";
-
-const tools: Anthropic.Tool[] = [
-  {
-    name: GET_WORKING_DIRECTORY,
-    description: "Get the absolute path of the CLI's current working directory.",
-    input_schema: { type: "object", properties: {}, additionalProperties: false },
-  },
-];
-
-function runTool({ id, name, input }: Anthropic.ToolUseBlock): ToolResult {
-  const result = { type: "tool_result", tool_use_id: id } as const;
-
-  try {
-    if (name !== GET_WORKING_DIRECTORY) throw new Error(`未知工具：${name}。`);
-    if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).length > 0) {
-      throw new Error(`${name} 的参数必须是空对象。`);
-    }
-
-    return { ...result, content: process.cwd() };
-  } catch (error) {
-    return { ...result, content: error instanceof Error ? error.message : "工具执行失败。", is_error: true };
-  }
-}
 
 export class Agent {
   private readonly history: AgentMessage[] = [];
   private running = false;
 
   constructor(private readonly client: Pick<ReturnType<typeof createDeepSeekClient>, "completeMessage">) {}
+
+  describeHistory(): string {
+    return formatHistory(this.history);
+  }
 
   async run(prompt: string, signal?: AbortSignal): Promise<string> {
     if (this.running) throw new Error("Agent 正在处理另一项任务。");

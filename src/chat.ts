@@ -1,6 +1,7 @@
 import { stdin, stderr } from "node:process";
 import { createInterface } from "node:readline";
 import type { ChatMessage, ChatReply, createDeepSeekClient } from "./deepseek.js";
+import { formatHistory } from "./history.js";
 
 export function printReply(reply: ChatReply, historyLength?: number) {
   console.log(reply.text);
@@ -11,20 +12,34 @@ export function printReply(reply: ChatReply, historyLength?: number) {
 }
 
 export async function runChat(client: ReturnType<typeof createDeepSeekClient>) {
+  const history: ChatMessage[] = [];
+  await runConversation(async (prompt, signal) => {
+    const userMessage = { role: "user", content: prompt } as const;
+    const reply = await client.complete([...history, userMessage], signal);
+    history.push(userMessage, { role: "assistant", content: reply.text });
+    printReply(reply, history.length);
+  }, () => formatHistory(history));
+}
+
+export async function runConversation(
+  onPrompt: (prompt: string, signal: AbortSignal) => Promise<void>,
+  describeHistory: () => string,
+) {
   const interactive = Boolean(stdin.isTTY && stderr.isTTY);
   const lines = createInterface({ input: stdin, output: stderr, terminal: interactive, prompt: "你: " });
-  const history: ChatMessage[] = [];
   const controller = new AbortController();
 
-  lines.on("SIGINT", () => {
+  const interrupt = () => {
     process.exitCode = 130;
     controller.abort();
     lines.close();
-  });
+  };
+  lines.on("SIGINT", interrupt);
+  process.on("SIGINT", interrupt);
 
   try {
     if (interactive) {
-      console.error("输入 exit 或按 Ctrl+D 退出。");
+      console.error("输入 /history 查看消息结构，输入 exit 或按 Ctrl+D 退出。");
       lines.prompt();
     }
 
@@ -32,12 +47,11 @@ export async function runChat(client: ReturnType<typeof createDeepSeekClient>) {
       const prompt = line.trim();
       if (controller.signal.aborted || prompt.toLowerCase() === "exit") break;
 
-      if (prompt) {
-        const userMessage = { role: "user", content: prompt } as const;
+      if (prompt === "/history") {
+        console.error(describeHistory());
+      } else if (prompt) {
         try {
-          const reply = await client.complete([...history, userMessage], controller.signal);
-          history.push(userMessage, { role: "assistant", content: reply.text });
-          printReply(reply, history.length);
+          await onPrompt(prompt, controller.signal);
         } catch (error) {
           if (controller.signal.aborted) break;
           console.error(error instanceof Error ? error.message : "DeepSeek 请求失败。");
@@ -47,6 +61,7 @@ export async function runChat(client: ReturnType<typeof createDeepSeekClient>) {
       if (interactive) lines.prompt();
     }
   } finally {
+    process.off("SIGINT", interrupt);
     lines.close();
   }
 }

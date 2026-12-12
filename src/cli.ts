@@ -3,8 +3,8 @@
 import { createRequire } from "node:module";
 import { loadEnvFile } from "node:process";
 import { Command, InvalidArgumentError } from "commander";
-import { Agent } from "./agent.js";
-import { printReply, runChat } from "./chat.js";
+import { Agent } from "./agent/agent.js";
+import { printReply, runChat, runConversation } from "./chat.js";
 import { createDeepSeekClient } from "./deepseek.js";
 import { DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS, execShell } from "./shell.js";
 
@@ -69,14 +69,21 @@ program
 
 program
   .command("agent")
-  .argument("<问题...>", "要交给 Agent 的任务")
-  .description("运行一次可调用工具的 Agent 任务")
+  .argument("[问题...]", "要交给 Agent 的任务，省略时进入交互模式")
+  .description("运行可调用工具的 Agent")
   .helpOption("-h, --help", "显示帮助")
-  .action(async (words: string[], _options: ChatOptions, command: Command) => {
+  .action(async (words: string[] = [], _options: ChatOptions, command: Command) => {
     const prompt = words.join(" ").trim();
-    if (!prompt) throw new Error('请提供任务，例如 jackcli agent "当前工作目录是什么？"。');
+    if (words.length > 0 && !prompt) throw new Error('请提供任务，例如 jackcli agent "当前工作目录是什么？"。');
 
     const agent = new Agent(createClientForCommand(command));
+    if (!prompt) {
+      await runConversation(async (input, signal) => {
+        console.log(await agent.run(input, signal));
+      }, () => agent.describeHistory());
+      return;
+    }
+
     const controller = new AbortController();
     const interrupt = () => controller.abort();
     process.on("SIGINT", interrupt);
