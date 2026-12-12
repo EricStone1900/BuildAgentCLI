@@ -98,7 +98,9 @@ program
         await renderAgent({
           agent,
           version,
+          model: config.values.model,
           toolCount: tools.length,
+          readOnly: Boolean(readOnly),
           commands: new Map([
             ["/history", describeHistory],
             ["/config", describeConfig],
