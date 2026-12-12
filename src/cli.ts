@@ -3,7 +3,7 @@
 import { createRequire } from "node:module";
 import { loadEnvFile } from "node:process";
 import { Command, InvalidArgumentError } from "commander";
-import { runAgent } from "./agent.js";
+import { Agent } from "./agent.js";
 import { printReply, runChat } from "./chat.js";
 import { createDeepSeekClient } from "./deepseek.js";
 import { DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS, execShell } from "./shell.js";
@@ -76,13 +76,13 @@ program
     const prompt = words.join(" ").trim();
     if (!prompt) throw new Error('请提供任务，例如 jackcli agent "当前工作目录是什么？"。');
 
-    const client = createClientForCommand(command);
+    const agent = new Agent(createClientForCommand(command));
     const controller = new AbortController();
     const interrupt = () => controller.abort();
     process.on("SIGINT", interrupt);
 
     try {
-      printReply(await runAgent(client, prompt, controller.signal));
+      console.log(await agent.run(prompt, controller.signal));
     } catch (error) {
       if (!controller.signal.aborted) throw error;
       console.error("Agent 已中断。");

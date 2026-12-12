@@ -40,6 +40,8 @@ jackcli agent "请调用工具并告诉我当前工作目录的绝对路径"
 
 `agent` 在一次任务中可多次请求 DeepSeek。模型可以调用 `get_working_directory` 获取 CLI 的当前工作目录，再根据回传的结果回答。每次任务最多请求模型 10 次，可按 Ctrl+C 中断。
 
+单条工具结果与同一轮的工具输出总量都以 10,000 字符为上限。超出时会截断内容，预算用完后为后续调用回传简短提示。最终回答写入 stdout，对话记录、工具摘要和累计用量写入 stderr。
+
 ## 执行本地命令
 
 `jackcli exec <command>` 通过 `/bin/sh` 在当前目录执行命令，支持 macOS 和 Linux，无需配置 `DS_API_KEY`。

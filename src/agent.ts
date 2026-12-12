@@ -1,5 +1,13 @@
 import type Anthropic from "@anthropic-ai/sdk";
-import { getTokenUsage, toChatReply, type ChatReply, type createDeepSeekClient } from "./deepseek.js";
+import { getTokenUsage, toChatReply, type createDeepSeekClient } from "./deepseek.js";
+import {
+  formatConversationStats,
+  formatMessage,
+  limitToolResults,
+  toApiMessages,
+  type AgentMessage,
+  type ToolResult,
+} from "./messages.js";
 
 const MAX_TURNS = 10;
 const GET_WORKING_DIRECTORY = "get_working_directory";
@@ -12,7 +20,7 @@ const tools: Anthropic.Tool[] = [
   },
 ];
 
-function runTool({ id, name, input }: Anthropic.ToolUseBlock): Anthropic.ToolResultBlockParam {
+function runTool({ id, name, input }: Anthropic.ToolUseBlock): ToolResult {
   const result = { type: "tool_result", tool_use_id: id } as const;
 
   try {
@@ -27,46 +35,75 @@ function runTool({ id, name, input }: Anthropic.ToolUseBlock): Anthropic.ToolRes
   }
 }
 
-export async function runAgent(
-  client: Pick<ReturnType<typeof createDeepSeekClient>, "completeMessage">,
-  prompt: string,
-  signal?: AbortSignal,
-): Promise<ChatReply> {
-  const messages: Anthropic.MessageParam[] = [{ role: "user", content: prompt }];
-  let turns = 0;
-  let inputTokens = 0;
-  let outputTokens = 0;
+export class Agent {
+  private readonly history: AgentMessage[] = [];
+  private running = false;
 
-  while (turns < MAX_TURNS) {
-    signal?.throwIfAborted();
-    turns++;
-    const response = await client.completeMessage(messages, signal, tools);
-    signal?.throwIfAborted();
+  constructor(private readonly client: Pick<ReturnType<typeof createDeepSeekClient>, "completeMessage">) {}
 
-    const { content, stop_reason: stopReason } = response;
-    if (stopReason === "max_tokens" || stopReason === "model_context_window_exceeded") {
-      throw new Error(`DeepSeek 输出未完成，已达到 token 限制（${stopReason}）。`);
+  async run(prompt: string, signal?: AbortSignal): Promise<string> {
+    if (this.running) throw new Error("Agent 正在处理另一项任务。");
+    this.running = true;
+    const start = this.history.length;
+    this.history.push({ type: "user", role: "user", content: prompt, timestamp: Date.now() });
+    let turns = 0;
+    let completed = false;
+
+    try {
+      while (turns < MAX_TURNS) {
+        signal?.throwIfAborted();
+        turns++;
+        const response = await this.client.completeMessage(toApiMessages(this.history), signal, tools);
+        const { content, stop_reason: stopReason } = response;
+        this.history.push({
+          type: "assistant",
+          role: "assistant",
+          content,
+          timestamp: Date.now(),
+          usage: getTokenUsage(response),
+          stopReason,
+        });
+        signal?.throwIfAborted();
+
+        if (stopReason === "max_tokens" || stopReason === "model_context_window_exceeded") {
+          throw new Error(`DeepSeek 输出未完成，已达到 token 限制（${stopReason}）。`);
+        }
+        if (stopReason === "pause_turn") {
+          throw new Error("DeepSeek 暂停了本轮响应（pause_turn）。");
+        }
+
+        const toolCalls = content.filter((block) => block.type === "tool_use");
+        if (toolCalls.length === 0) {
+          if (stopReason === "tool_use") throw new Error("DeepSeek 请求调用工具，但未返回工具调用内容。");
+          const reply = toChatReply(response).text;
+          completed = true;
+          return reply;
+        }
+
+        // 最后一轮若仍请求工具，下一轮已无法把结果发给模型。
+        if (turns === MAX_TURNS) break;
+
+        this.history.push({
+          type: "tool_result",
+          role: "user",
+          content: limitToolResults(toolCalls.map(runTool)),
+          timestamp: Date.now(),
+        });
+      }
+
+      throw new Error(`Agent 已达到 ${MAX_TURNS} 轮模型请求上限。`);
+    } finally {
+      const currentRun = this.history.slice(start);
+      const stats = formatConversationStats(this.history);
+      // 未完成的请求可能留下无法配对的工具调用，不能带入下一次运行。
+      if (!completed) this.history.length = start;
+      this.running = false;
+
+      for (const message of currentRun) {
+        const formatted = formatMessage(message);
+        if (formatted) console.error(formatted);
+      }
+      console.error(stats);
     }
-    if (stopReason === "pause_turn") {
-      throw new Error("DeepSeek 暂停了本轮响应（pause_turn）。");
-    }
-
-    const toolCalls = content.filter((block) => block.type === "tool_use");
-    if (toolCalls.length === 0) {
-      if (stopReason === "tool_use") throw new Error("DeepSeek 请求调用工具，但未返回工具调用内容。");
-      const reply = toChatReply(response);
-      return { ...reply, inputTokens: inputTokens + reply.inputTokens, outputTokens: outputTokens + reply.outputTokens };
-    }
-
-    // 最后一轮若仍请求工具，下一轮已无法把结果发给模型。
-    if (turns === MAX_TURNS) break;
-
-    const usage = getTokenUsage(response);
-    inputTokens += usage.inputTokens;
-    outputTokens += usage.outputTokens;
-    messages.push({ role: "assistant", content });
-    messages.push({ role: "user", content: toolCalls.map(runTool) });
   }
-
-  throw new Error(`Agent 已达到 ${MAX_TURNS} 轮模型请求上限。`);
 }

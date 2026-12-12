@@ -12,11 +12,11 @@ const textBlock = (text) => ({ type: "text", text });
 const answer = (text) => ({ stop_reason: "end_turn", content: [textBlock(text)] });
 const toolUse = (id, name = "get_working_directory", input = {}) => ({ type: "tool_use", id, name, input });
 
-function runCLI(responses, args = ["agent", prompt]) {
+function runCLI(responses, args = ["agent", prompt], mockEnv = {}) {
   const result = spawnSync(process.execPath, ["--import", mock.href, cli, ...args], {
     cwd,
     encoding: "utf8",
-    env: { ...process.env, DS_API_KEY: "test-key", MOCK_DEEPSEEK_RESPONSES: JSON.stringify(responses) },
+    env: { ...process.env, DS_API_KEY: "test-key", MOCK_DEEPSEEK_RESPONSES: JSON.stringify(responses), ...mockEnv },
     timeout: 10_000,
   });
   assert.ifError(result.error);
@@ -45,7 +45,12 @@ test("agent sends the full assistant turn and ordered tool results back to the m
 
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, `${cwd}\n`);
-  assert.match(result.stderr, /输入 24 tokens \| 输出 6 tokens \| 停止原因 end_turn/);
+  assert.match(result.stderr, /输入 24 tokens \| 输出 6 tokens \| 最后响应停止原因 end_turn/);
+  assert.match(result.stderr, /消息 6 条（用户 1，助手 3，工具 2，工具结果 3 个）/);
+  assert.match(result.stderr, /\[\d{2}:\d{2}:\d{2}\] 用户 › 当前工作目录是什么？/);
+  assert.match(result.stderr, /助手 › 我来检查。/);
+  assert.match(result.stderr, /工具调用 › get_working_directory · call_1/);
+  assert.match(result.stderr, /工具结果 › call_1 · /);
   assert.equal(result.requests.length, 3);
   const initial = { role: "user", content: prompt };
   assert.deepEqual(result.requests[0].messages, [initial]);
@@ -83,6 +88,41 @@ test("agent reports unknown tools and invalid inputs as tool results", () => {
   ]);
 });
 
+test("agent keeps every tool result when multiple outputs exhaust the batch budget", () => {
+  const output = "x".repeat(6_000);
+  const calls = [toolUse("first"), toolUse("second"), toolUse("third"), toolUse("unknown", "missing_tool")];
+  const result = runCLI([
+    { stop_reason: "tool_use", content: calls },
+    answer("完成"),
+  ], undefined, { MOCK_TOOL_OUTPUT: output });
+
+  assert.equal(result.status, 0, result.stderr);
+  const { role, content } = result.requests[1].messages.at(-1);
+  assert.equal(role, "user");
+  assert.deepEqual(content.map((block) => block.tool_use_id), calls.map((call) => call.id));
+  assert.equal(content[0].content, output);
+  assert.equal(content[1].content.length, 4_000);
+  assert.match(content[1].content, /^x+\n\[内容已截断，原始长度 6000 字符\]$/);
+  assert.equal(content[2].content, "[本轮工具输出预算已用完]");
+  assert.equal(content[3].content, "[本轮工具输出预算已用完]");
+  assert.equal(content[3].is_error, true);
+  assert.match(result.stderr, /工具结果 › first · x{200}…\n/);
+  assert.doesNotMatch(result.stderr, /x{201}/);
+});
+
+test("agent truncates a single overlong tool result without splitting a Unicode character", () => {
+  const notice = "\n[内容已截断，原始长度 10002 字符]";
+  const prefix = "x".repeat(10_000 - notice.length - 1);
+  const output = prefix + "😀" + "x".repeat(10_002 - prefix.length - 2);
+  const result = runCLI([
+    { stop_reason: "tool_use", content: [toolUse("large")] },
+    answer("完成"),
+  ], undefined, { MOCK_TOOL_OUTPUT: output });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.requests[1].messages.at(-1).content[0].content, prefix + notice);
+});
+
 test("agent stops after ten requests and can still accept a final answer on request ten", () => {
   const calls = Array.from({ length: 10 }, (_, index) => ({
     stop_reason: "tool_use",
@@ -93,11 +133,31 @@ test("agent stops after ten requests and can still accept a final answer on requ
   assert.equal(limited.stdout, "");
   assert.equal(limited.status, 1);
   assert.match(limited.stderr, /10 轮模型请求上限/);
+  assert.match(limited.stderr, /输入 80 tokens \| 输出 20 tokens/);
+  assert.match(limited.stderr, /消息 20 条（用户 1，助手 10，工具 9，工具结果 9 个）/);
 
   const completed = runCLI([...calls.slice(0, 9), answer("完成")]);
   assert.equal(completed.requests.length, 10);
   assert.equal(completed.status, 0, completed.stderr);
   assert.equal(completed.stdout, "完成\n");
+});
+
+test("agent includes usage from a truncated model response in the final stats", () => {
+  const result = runCLI([
+    { stop_reason: "tool_use", content: [toolUse("cwd")] },
+    {
+      stop_reason: "max_tokens",
+      content: [textBlock("尚未完成"), toolUse("truncated_call")],
+      usage: { input_tokens: 10, cache_read_input_tokens: 4, cache_creation_input_tokens: 3, output_tokens: 20 },
+    },
+  ]);
+
+  assert.equal(result.status, 1);
+  assert.equal(result.requests.length, 2);
+  assert.equal(result.stdout, "");
+  assert.match(result.stderr, /输入 25 tokens \| 输出 22 tokens \| 最后响应停止原因 max_tokens/);
+  assert.match(result.stderr, /消息 4 条（用户 1，助手 2，工具 1，工具结果 1 个）/);
+  assert.match(result.stderr, /已达到 token 限制/);
 });
 
 test("agent exits on truncation, an invalid tool response, or an API error", () => {
