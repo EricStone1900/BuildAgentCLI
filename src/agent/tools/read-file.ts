@@ -7,6 +7,7 @@ const MAX_FILE_BYTES = 10_000;
 
 export const readFile = buildTool({
   name: "read_file",
+  isReadOnly: true,
   schema: {
     description: "Read a local UTF-8 text file. Relative paths use the current working directory. Long files are truncated.",
     input_schema: {

@@ -3,8 +3,7 @@
 import { createRequire } from "node:module";
 import { Command } from "commander";
 import { Agent } from "./agent/agent.js";
-import { ToolRegistry } from "./agent/tool-registry.js";
-import { createDefaultTools } from "./agent/tools.js";
+import { createToolRegistry } from "./agent/tools.js";
 import { printReply, runChat, runConversation } from "./chat.js";
 import { createDeepSeekClient } from "./deepseek.js";
 import { formatConfig, loadConfig } from "./config.js";
@@ -15,6 +14,8 @@ type ChatOptions = {
   system?: string;
   maxTurns?: string;
 };
+
+type AgentOptions = ChatOptions & { readOnly?: boolean };
 
 function configForCommand(command: Command) {
   const { model, system, maxTurns } = command.optsWithGlobals<ChatOptions>();
@@ -68,19 +69,26 @@ program
   .argument("[问题...]", "要交给 Agent 的任务，省略时进入交互模式")
   .description("运行可调用工具的 Agent")
   .option("--max-turns <轮次>", "设置 Agent 最大模型轮次")
+  .option("--read-only", "仅启用只读工具")
   .helpOption("-h, --help", "显示帮助")
-  .action(async (words: string[] = [], _options: ChatOptions, command: Command) => {
+  .action(async (words: string[] = [], { readOnly }: AgentOptions, command: Command) => {
     const prompt = words.join(" ").trim();
     if (words.length > 0 && !prompt) throw new Error('请提供任务，例如 jackcli agent "当前工作目录是什么？"。');
 
     const config = configForCommand(command);
     const client = createClient(config);
-    const registry = new ToolRegistry(createDefaultTools(config.values));
+    const registry = createToolRegistry(config.values, { readOnly });
     const agent = new Agent(client, registry, process.cwd(), config.values.maxTurns);
     if (!prompt) {
       await runConversation(async (input, signal) => {
         console.log(await agent.run(input, signal));
-      }, () => agent.describeHistory(), () => formatConfig(config), () => client.cost.describe());
+      }, () => agent.describeHistory(), () => formatConfig(config), () => client.cost.describe(), () => {
+        const tools = registry.getAll();
+        return [
+          `[可用工具 · ${tools.length} 个]`,
+          ...tools.map(({ name, isReadOnly, schema }) => `${name} [${isReadOnly ? "只读" : "可写"}] ${schema.description}`),
+        ].join("\n");
+      });
       return;
     }
 

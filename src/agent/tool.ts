@@ -8,9 +8,10 @@ export interface ToolContext {
 export interface Tool {
   readonly name: string;
   readonly schema: Readonly<Required<Pick<Anthropic.Tool, "description" | "input_schema">>>;
+  readonly isReadOnly?: boolean;
   call(input: unknown, context: ToolContext): Promise<string>;
 }
 
 export function buildTool(definition: Tool): Tool {
-  return Object.freeze(definition);
+  return Object.freeze({ ...definition, isReadOnly: definition.isReadOnly ?? false });
 }

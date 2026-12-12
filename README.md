@@ -65,9 +65,24 @@ jackcli agent "请用 bash 工具执行 ls -1，并总结当前目录的文件"
 
 `agent` 在一次任务中可多次请求 DeepSeek。每次任务默认最多请求模型 10 次，可按 Ctrl+C 中断。
 
+交互模式下输入 `/tools` 可在本地查看当前可用的工具、用途和读写属性。使用 `--read-only` 时，模型只能调用 `get_working_directory`、`read_file`、`glob` 和 `grep`。该选项适用于交互和单次任务。
+
+```sh
+jackcli agent --read-only
+jackcli agent --read-only "用 grep 找到 src 里的 TODO"
+```
+
 - `get_working_directory` 获取当前工作目录的绝对路径。
 - `read_file` 读取本地 UTF-8 文本，接受绝对路径或相对于当前目录的路径，最多返回 10,000 字节。返回的内容会发送给 DeepSeek。
+- `file_write` 接收工作目录内的相对 `path` 和完整的 UTF-8 文本 `content`。它会创建缺失的父目录，通过原子替换创建或覆盖普通文件，并拒绝包含 `..` 的路径段和符号链接。
+- `file_edit` 接收相对 `path`、`old_string` 和 `new_string`，在已有文件中精确替换唯一匹配的片段。找不到时回传带行号的短预览，多处匹配时提示增加上下文。单点修改用 `file_edit`，新建或生成整个文件用 `file_write`。
+- `glob` 用 `pattern` 匹配文件路径，例如 `**/*.ts`。可用相对 `path` 限定搜索目录。
+- `grep` 用忽略大小写的正则 `pattern` 搜索文本，返回工作区相对路径、行号和匹配行。可用相对 `path` 限定文件或目录，用 `include` 按扩展名过滤，例如 `ts`。它会跳过二进制文件和超过 1 MiB 的文件。
 - `bash` 接收一个 `command` 字符串，通过与 `jackcli exec` 相同的执行器，在 Agent 的工作目录用 `/bin/sh` 运行命令。执行器在启动前检查危险命令，工具将退出码和捕获的输出回传给 DeepSeek。
+
+```sh
+jackcli agent '用 glob 查找 **/*.ts，再用 grep 在 src 中搜索 TODO，并给出行号'
+```
 
 `bash` 使用 [配置](#配置) 中的 `shellTimeoutMs` 和 `shellMaxOutputBytes`。可通过项目或全局 JSON 配置设置，也可用环境变量覆盖。默认每条命令超时 30 秒，stdout 和 stderr 各最多保留 1 MiB。下面的示例把超时设为 5 秒，并把每个输出流的上限设为 4,096 字节。
 

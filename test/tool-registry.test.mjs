@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { registerHooks } from "node:module";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import fsPromises from "node:fs/promises";
+import { registerHooks, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { Worker } from "node:worker_threads";
 import { transformSync } from "esbuild";
 
 // Source imports use the emitted .js paths. Resolve them to TypeScript in this test.
@@ -24,7 +26,7 @@ const hooks = registerHooks({
     return nextLoad(url, context);
   },
 });
-const [{ Agent }, { ToolRegistry }, { buildTool }, { createDefaultTools }, { createDeepSeekClient }, { DEFAULT_CONFIG }] = await Promise.all([
+const [{ Agent }, { ToolRegistry }, { buildTool }, { createToolRegistry }, { createDeepSeekClient }, { DEFAULT_CONFIG }] = await Promise.all([
   import("../src/agent/agent.ts"),
   import("../src/agent/tool-registry.ts"),
   import("../src/agent/tool.ts"),
@@ -34,7 +36,6 @@ const [{ Agent }, { ToolRegistry }, { buildTool }, { createDefaultTools }, { cre
 ]);
 hooks.deregister();
 
-const defaultTools = createDefaultTools(DEFAULT_CONFIG);
 const answer = {
   stop_reason: "end_turn",
   content: [{ type: "text", text: "完成" }],
@@ -42,6 +43,87 @@ const answer = {
 };
 const makeCall = (name, input = {}) => ({ type: "tool_use", id: "call_1", name, input });
 const schema = { description: "Test tool.", input_schema: { type: "object", properties: {} } };
+
+test("glob matches root and nested files and scopes patterns to the requested directory", async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), "jackcli-glob-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  for (const dir of ["src/deep", ".hidden", "node_modules"]) mkdirSync(join(cwd, dir), { recursive: true });
+  for (const path of ["root.ts", "src/a.ts", "src/deep/b.ts", ".hidden/x.ts", "node_modules/x.ts"]) {
+    writeFileSync(join(cwd, path), "data");
+  }
+  const registry = createToolRegistry(DEFAULT_CONFIG);
+  const run = (input) => registry.execute(makeCall("glob", input), { cwd });
+  const all = await run({ pattern: "**/*.ts" });
+  assert.equal(all.content, "找到 3 个文件\nroot.ts\nsrc/a.ts\nsrc/deep/b.ts");
+  assert.equal((await run({ path: "src", pattern: "?.ts" })).content, "找到 1 个文件\nsrc/a.ts");
+  assert.equal((await run({ path: "src", pattern: "*.go" })).content, "没有匹配的文件。");
+  for (const path of ["../outside", "root.ts", "missing", cwd]) {
+    assert.equal((await run({ path, pattern: "**" })).is_error, true);
+  }
+  if (process.platform !== "win32") {
+    symlinkSync("src", join(cwd, "linked"));
+    symlinkSync("root.ts", join(cwd, "alias.ts"));
+    assert.equal((await run({ path: "linked/deep", pattern: "**" })).is_error, true);
+    assert.equal((await run({ pattern: "**/*.ts" })).content, all.content);
+  }
+});
+
+test("grep searches a single file or directory and filters by extension and text type", async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), "jackcli-grep-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  writeFileSync(join(cwd, "a.ts"), "first\r\n  TODO: test\r\nlast");
+  writeFileSync(join(cwd, "README"), "todo: docs\n");
+  writeFileSync(join(cwd, "binary.ts"), "todo\0");
+  writeFileSync(join(cwd, "large.ts"), "x".repeat(1024 * 1024) + "todo");
+  const registry = createToolRegistry(DEFAULT_CONFIG);
+  const run = (input) => registry.execute(makeCall("grep", input), { cwd });
+  const result = await run({ pattern: "^\\s*(todo):", include: "ts" });
+  assert.equal(result.content, "找到 1 条匹配行\na.ts:2:   TODO: test\n[跳过 2 个非文本、超限或读取期间变化的文件]");
+  assert.equal((await run({ pattern: "todo", path: "README" })).content, "找到 1 条匹配行\nREADME:1: todo: docs");
+  assert.equal((await run({ pattern: "todo", path: "README", include: "ts" })).content, "没有匹配的内容。");
+  assert.match((await run({ pattern: "[" })).content, /无效的正则/);
+  assert.equal((await run({ pattern: ".", path: "../outside" })).is_error, true);
+  if (process.platform !== "win32") {
+    symlinkSync("README", join(cwd, "linked"));
+    assert.equal((await run({ pattern: "todo", path: "linked" })).is_error, true);
+  }
+});
+
+test("glob and grep label results when their limits are reached", async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), "jackcli-search-limit-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  for (let index = 0; index < 201; index++) writeFileSync(join(cwd, `${index}.txt`), "");
+  writeFileSync(join(cwd, "many.log"), "x\n".repeat(501));
+  writeFileSync(join(cwd, "long.log"), ("a".repeat(1_500) + "needle" + "b".repeat(1_000) + "\n").repeat(10));
+  const registry = createToolRegistry(DEFAULT_CONFIG);
+  const glob = await registry.execute(makeCall("glob", { pattern: "*.txt" }), { cwd });
+  assert.match(glob.content, /^返回 200 个文件（结果已截断）/);
+  const grep = await registry.execute(makeCall("grep", { pattern: "^x", path: "many.log" }), { cwd });
+  assert.match(grep.content, /^返回 500 条匹配行（结果已截断）/);
+  const long = await registry.execute(makeCall("grep", { pattern: "needle", path: "long.log" }), { cwd });
+  assert.match(long.content, /结果已截断/);
+  assert.match(long.content, /needle/);
+  assert.ok(long.content.length < 10_000);
+});
+
+test("grep cancellation terminates the regex worker and glob honors cancellation", async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), "jackcli-search-abort-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  writeFileSync(join(cwd, "target"), "match");
+  const controller = new AbortController();
+  const reason = new Error("cancelled");
+  const registry = createToolRegistry(DEFAULT_CONFIG);
+  const postMessage = Worker.prototype.postMessage;
+  const terminate = t.mock.method(Worker.prototype, "terminate");
+  t.mock.method(Worker.prototype, "postMessage", function (...args) {
+    postMessage.apply(this, args);
+    controller.abort(reason);
+  });
+  const context = { cwd, abortSignal: controller.signal };
+  await assert.rejects(registry.execute(makeCall("grep", { pattern: "." }), context), (error) => error === reason);
+  assert.equal(terminate.mock.callCount(), 1);
+  await assert.rejects(registry.execute(makeCall("glob", { pattern: "*" }), context), (error) => error === reason);
+});
 
 test("agent advertises and calls an injected tool once even when the next model request retries", async (t) => {
   const notice = "\n[内容已截断，原始长度 10002 字符]";
@@ -76,7 +158,7 @@ test("agent advertises and calls an injected tool once even when the next model 
 });
 
 test("read_file resolves the same relative path against each injected working directory", async (t) => {
-  const registry = new ToolRegistry(defaultTools);
+  const registry = createToolRegistry(DEFAULT_CONFIG);
   const call = makeCall("read_file", { path: "example.txt" });
   const contents = await Promise.all(["first", "second"].map(async (text) => {
     const cwd = mkdtempSync(join(tmpdir(), "jackcli-context-"));
@@ -88,8 +170,32 @@ test("read_file resolves the same relative path against each injected working di
 });
 
 test("tool registry rejects duplicate names", () => {
-  const [tool] = defaultTools;
-  assert.throws(() => new ToolRegistry([tool, tool]), /工具重复注册：get_working_directory/);
+  const registry = createToolRegistry(DEFAULT_CONFIG);
+  const readOnly = registry.get("get_working_directory");
+  const writable = registry.get("bash");
+  assert.throws(() => new ToolRegistry([readOnly, readOnly]), /工具重复注册：get_working_directory/);
+  assert.throws(() => new ToolRegistry([writable, writable], { readOnly: true }), /工具重复注册：bash/);
+});
+
+test("registry uses the enabled tool order for lookup, groups, and API declarations", () => {
+  const readOnlyNames = ["get_working_directory", "read_file", "glob", "grep"];
+  const writableNames = ["bash", "file_write", "file_edit"];
+  const names = (tools) => tools.map(({ name }) => name);
+  const full = createToolRegistry(DEFAULT_CONFIG);
+  const restricted = createToolRegistry(DEFAULT_CONFIG, { readOnly: true });
+  assert.deepEqual(names(full.getAll()), ["get_working_directory", "read_file", ...writableNames, "glob", "grep"]);
+  assert.deepEqual(names(full.getReadOnly()), readOnlyNames);
+  assert.deepEqual(names(full.getWritable()), writableNames);
+  assert.deepEqual(names(restricted.getAll()), readOnlyNames);
+  assert.deepEqual(names(restricted.getReadOnly()), readOnlyNames);
+  assert.deepEqual(restricted.getWritable(), []);
+  assert.deepEqual(names(restricted.toApiTools()), readOnlyNames);
+  assert.equal(restricted.get("file_edit"), undefined);
+  assert.equal(restricted.get("grep"), full.get("grep"));
+
+  const custom = buildTool({ name: "custom", schema, async call() { return "ok"; } });
+  assert.equal(custom.isReadOnly, false);
+  assert.equal(new ToolRegistry([custom], { readOnly: true }).get(custom.name), undefined);
 });
 
 test("read_file follows symlinks before resolving parent path segments on POSIX", {
@@ -102,9 +208,204 @@ test("read_file follows symlinks before resolving parent path segments on POSIX"
   writeFileSync(join(cwd, "example.txt"), "local file");
   writeFileSync(join(cwd, "target", "example.txt"), "target file");
 
-  const registry = new ToolRegistry(defaultTools);
+  const registry = createToolRegistry(DEFAULT_CONFIG);
   const result = await registry.execute(makeCall("read_file", { path: "link/../example.txt" }), { cwd });
   assert.equal(result.content, "target file");
+});
+
+test("file_write creates parent directories, writes UTF-8, and can overwrite with empty content", async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), "jackcli-write-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const registry = createToolRegistry(DEFAULT_CONFIG);
+  const path = "docs/nested/example.txt";
+  const target = join(cwd, path);
+
+  const created = await registry.execute(makeCall("file_write", { path, content: "你好" }), { cwd });
+  assert.equal(created.is_error, undefined, created.content);
+  assert.match(created.content, /6 字节/);
+  assert.equal(readFileSync(target, "utf8"), "你好");
+  const overwritten = await registry.execute(makeCall("file_write", { path, content: "" }), { cwd });
+  assert.equal(overwritten.is_error, undefined, overwritten.content);
+  assert.equal(readFileSync(target, "utf8"), "");
+  assert.deepEqual(readdirSync(join(cwd, "docs", "nested")), ["example.txt"]);
+});
+
+test("file_write rejects traversal, absolute paths, and non-file targets", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "jackcli-write-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const cwd = join(root, "project");
+  const sibling = join(root, "project-other");
+  mkdirSync(cwd);
+  mkdirSync(sibling);
+  mkdirSync(join(cwd, "directory"));
+  writeFileSync(join(cwd, "file"), "original");
+  const registry = createToolRegistry(DEFAULT_CONFIG);
+
+  for (const path of [
+    "../project-other/result.txt", join(sibling, "result.txt"), "nested/../result.txt",
+    "C:/result.txt", "C:result.txt", "\\\\server\\share\\result.txt", "file\0.txt",
+    "directory", "file/child.txt", "trailing/",
+  ]) {
+    const result = await registry.execute(makeCall("file_write", { path, content: "unexpected" }), { cwd });
+    assert.equal(result.is_error, true, JSON.stringify(path));
+  }
+  assert.deepEqual(readdirSync(sibling), []);
+  assert.deepEqual(readdirSync(cwd).sort(), ["directory", "file"]);
+  assert.equal(readFileSync(join(cwd, "file"), "utf8"), "original");
+});
+
+test("file_write rejects linked directories and file targets", {
+  skip: process.platform === "win32",
+}, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "jackcli-write-link-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const cwd = join(root, "project");
+  const outside = join(root, "outside");
+  mkdirSync(cwd);
+  mkdirSync(outside);
+  writeFileSync(join(outside, "target"), "original");
+  symlinkSync(outside, join(cwd, "dir-link"));
+  symlinkSync(join(outside, "target"), join(cwd, "file-link"));
+  symlinkSync(join(outside, "missing"), join(cwd, "dangling"));
+  const registry = createToolRegistry(DEFAULT_CONFIG);
+  for (const path of ["dir-link/nested/result.txt", "file-link", "dangling"]) {
+    const result = await registry.execute(makeCall("file_write", { path, content: "unexpected" }), { cwd });
+    assert.equal(result.is_error, true, path);
+  }
+  assert.deepEqual(readdirSync(outside), ["target"]);
+  assert.equal(readFileSync(join(outside, "target"), "utf8"), "original");
+});
+
+test("file_write preserves the original file and cleans up on failure or cancellation", async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), "jackcli-write-abort-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  writeFileSync(join(cwd, "target"), "original");
+  const registry = createToolRegistry(DEFAULT_CONFIG);
+  const call = makeCall("file_write", { path: "target", content: "replacement" });
+  const controller = new AbortController();
+  const reason = new Error("cancelled");
+  const open = fsPromises.open;
+  const mock = t.mock.method(fsPromises, "open", async (...args) => {
+    const file = await open(...args);
+    const sync = file.sync.bind(file);
+    file.sync = async () => {
+      if (mock.mock.callCount() === 1) throw new Error("sync failed");
+      await sync();
+      controller.abort(reason);
+    };
+    return file;
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  });
+
+  const failed = await registry.execute(call, { cwd });
+  assert.equal(failed.is_error, true);
+  assert.equal(failed.content, "sync failed");
+  assert.deepEqual(readdirSync(cwd), ["target"]);
+  assert.equal(readFileSync(join(cwd, "target"), "utf8"), "original");
+  await assert.rejects(registry.execute(call, { cwd, abortSignal: controller.signal }), (error) => error === reason);
+  assert.deepEqual(readdirSync(cwd), ["target"]);
+  assert.equal(readFileSync(join(cwd, "target"), "utf8"), "original");
+});
+
+test("file_edit replaces one fragment literally and preserves the BOM and CRLF", async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), "jackcli-edit-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const target = join(cwd, "target");
+  writeFileSync(target, "\uFEFFstart\r\nold\r\nend\r\n");
+  const registry = createToolRegistry(DEFAULT_CONFIG);
+  const edit = (old_string, new_string) =>
+    registry.execute(makeCall("file_edit", { path: "target", old_string, new_string }), { cwd });
+
+  const result = await edit("old", "$&");
+  assert.equal(result.is_error, undefined, result.content);
+  assert.equal(readFileSync(target, "utf8"), "\uFEFFstart\r\n$&\r\nend\r\n");
+  const deleted = await edit("$&\r\n", "");
+  assert.equal(deleted.is_error, undefined, deleted.content);
+  assert.equal(readFileSync(target, "utf8"), "\uFEFFstart\r\nend\r\n");
+});
+
+test("file_edit reports a bounded numbered preview or an exact count for ambiguous matches", async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), "jackcli-edit-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const target = join(cwd, "target");
+  const registry = createToolRegistry(DEFAULT_CONFIG);
+  const edit = (old_string) =>
+    registry.execute(makeCall("file_edit", { path: "target", old_string, new_string: "new" }), { cwd });
+
+  const original = "aaaa\n" + Array.from({ length: 20 }, (_, i) => `line ${i + 2}`).join("\n");
+  writeFileSync(target, original);
+  const missing = await edit("missing");
+  assert.equal(missing.is_error, true);
+  assert.match(missing.content, /1\|aaaa\n2\|line 2/);
+  assert.match(missing.content, /20\|line 20/);
+  assert.doesNotMatch(missing.content, /21\|line 21/);
+  for (const [fragment, count] of [["aa", 3], ["a", 4]]) {
+    const ambiguous = await edit(fragment);
+    assert.equal(ambiguous.is_error, true);
+    assert.match(ambiguous.content, new RegExp(`出现了 ${count} 次.*增加上下文`));
+  }
+  assert.equal((await edit("")).is_error, true);
+  assert.equal(readFileSync(target, "utf8"), original);
+
+  writeFileSync(target, "x".repeat(5_000));
+  const longPreview = await edit("missing");
+  assert.ok(longPreview.content.slice(longPreview.content.indexOf("\n") + 1).length <= 2_000);
+  assert.match(longPreview.content, /\[预览已截断\]$/);
+});
+
+test("file_edit rejects unsafe paths and missing or invalid UTF-8 files", async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), "jackcli-edit-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const invalid = join(cwd, "invalid");
+  writeFileSync(invalid, Buffer.from([255]));
+  const paths = ["../target", invalid, "missing/target", "invalid"];
+  if (process.platform !== "win32") {
+    symlinkSync("invalid", join(cwd, "link"));
+    paths.push("link");
+  }
+  const registry = createToolRegistry(DEFAULT_CONFIG);
+  for (const path of paths) {
+    const result = await registry.execute(makeCall("file_edit", { path, old_string: "old", new_string: "new" }), { cwd });
+    assert.equal(result.is_error, true, path);
+  }
+  assert.equal(existsSync(join(cwd, "missing")), false);
+  assert.deepEqual(readFileSync(invalid), Buffer.from([255]));
+});
+
+test("file_edit preserves an external change detected before replacement", async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), "jackcli-edit-conflict-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const target = join(cwd, "target");
+  writeFileSync(target, "original");
+  const open = fsPromises.open;
+  const mock = t.mock.method(fsPromises, "open", async (path, flags, ...args) => {
+    const file = await open(path, flags, ...args);
+    if (flags === "wx") {
+      const sync = file.sync.bind(file);
+      file.sync = async () => {
+        await sync();
+        writeFileSync(target, "concurrent edit");
+      };
+    }
+    return file;
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  });
+
+  const registry = createToolRegistry(DEFAULT_CONFIG);
+  const call = makeCall("file_edit", { path: "target", old_string: "original", new_string: "replacement" });
+  const result = await registry.execute(call, { cwd });
+  assert.equal(result.is_error, true);
+  assert.match(result.content, /编辑期间已变化，请重新读取/);
+  assert.equal(readFileSync(target, "utf8"), "concurrent edit");
+  assert.deepEqual(readdirSync(cwd), ["target"]);
 });
 
 test("cancelling inside a tool rolls back the turn and the next run uses its own signal", async () => {
@@ -162,7 +463,7 @@ test("cancelling bash terminates its child process and rolls back the Agent turn
         content: [makeCall("bash", { command: "trap 'wait; exit 0' TERM; sh child.sh & wait" })],
       };
     },
-  }, new ToolRegistry(createDefaultTools({ ...DEFAULT_CONFIG, shellTimeoutMs: 5_000 })), cwd);
+  }, createToolRegistry({ ...DEFAULT_CONFIG, shellTimeoutMs: 5_000 }), cwd);
 
   const cancelled = assert.rejects(agent.run("取消命令", controller.signal), (error) => error === reason);
   try {

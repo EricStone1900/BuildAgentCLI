@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { test } from "node:test";
@@ -14,9 +14,9 @@ const textBlock = (text) => ({ type: "text", text });
 const answer = (text) => ({ stop_reason: "end_turn", content: [textBlock(text)] });
 const toolUse = (id, name = "get_working_directory", input = {}) => ({ type: "tool_use", id, name, input });
 
-function runCLI(responses, args = ["agent", prompt], mockEnv = {}, input) {
+function runCLI(responses, args = ["agent", prompt], mockEnv = {}, input, workdir = cwd) {
   const result = spawnSync(process.execPath, ["--import", mock.href, cli, ...args], {
-    cwd,
+    cwd: workdir,
     encoding: "utf8",
     input,
     env: { ...process.env, DS_API_KEY: "test-key", MOCK_DEEPSEEK_RESPONSES: JSON.stringify(responses), ...mockEnv },
@@ -30,6 +30,46 @@ function runCLI(responses, args = ["agent", prompt], mockEnv = {}, input) {
   const stderr = lines.filter((line) => !line.startsWith(requestPrefix)).join("\n");
   return { status: result.status, stdout: result.stdout, stderr, requests };
 }
+
+test("interactive /tools lists the tools advertised to the model in each mode", () => {
+  for (const flags of [[], ["--read-only"]]) {
+    const readOnly = flags.length > 0;
+    const result = runCLI([answer("完成")], ["agent", ...flags], {}, "/tools\n检查\nexit\n");
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.requests.length, 1);
+    assert.deepEqual(result.requests[0].messages, [{ role: "user", content: "检查" }]);
+    const listed = [...result.stderr.matchAll(/^([a-z_]+) \[(只读|可写)\] (.+)$/gm)];
+    assert.match(result.stderr, new RegExp(`可用工具 · ${readOnly ? 4 : 7} 个`));
+    assert.deepEqual(
+      listed.map(([, name, , description]) => ({ name, description })),
+      result.requests[0].tools.map(({ name, description }) => ({ name, description })),
+    );
+    assert.equal(listed.filter(([, , access]) => access === "可写").length, readOnly ? 0 : 3);
+  }
+});
+
+test("one-shot read-only agent rejects write and Bash requests before they reach the tools", (t) => {
+  const workdir = realpathSync(mkdtempSync(join(tmpdir(), "jackcli-read-only-")));
+  t.after(() => rmSync(workdir, { recursive: true, force: true }));
+  const calls = [
+    toolUse("write", "file_write", { path: "write.txt", content: "text" }),
+    toolUse("shell", "bash", { command: "printf text > shell.txt" }),
+    toolUse("cwd"),
+  ];
+  const result = runCLI([{ stop_reason: "tool_use", content: calls }, answer("完成")],
+    ["agent", "--read-only", prompt], {}, undefined, workdir);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.requests.length, 2);
+  for (const request of result.requests) {
+    assert.deepEqual(request.tools.map(({ name }) => name), ["get_working_directory", "read_file", "glob", "grep"]);
+  }
+  const [write, shell, read] = result.requests[1].messages.at(-1).content;
+  assert.deepEqual([write, shell].map(({ tool_use_id, is_error }) => [tool_use_id, is_error]), [
+    ["write", true], ["shell", true],
+  ]);
+  assert.deepEqual(read, { type: "tool_result", tool_use_id: "cwd", content: workdir });
+  assert.deepEqual(readdirSync(workdir), []);
+});
 
 test("chat /history reports text sizes without sending the command to the model", () => {
   const result = runCLI([answer("你好")], ["chat"], {}, "/history\n问\n/history\nexit\n");
@@ -132,7 +172,7 @@ test("agent sends the full assistant turn and ordered tool results back to the m
   for (const request of result.requests) {
     assert.equal(request.model, "test-model");
     assert.equal(request.system, "test-system");
-    assert.deepEqual(request.tools.map(({ name }) => name), ["get_working_directory", "read_file", "bash"]);
+    assert.deepEqual(request.tools.map(({ name }) => name), ["get_working_directory", "read_file", "bash", "file_write", "file_edit", "glob", "grep"]);
   }
   const firstResults = [initial, { role: "assistant", content }, {
     role: "user",
@@ -144,6 +184,20 @@ test("agent sends the full assistant turn and ordered tool results back to the m
     { role: "assistant", content: [toolUse("call_3")] },
     { role: "user", content: [{ type: "tool_result", tool_use_id: "call_3", content: cwd }] },
   ]);
+});
+
+test("agent runs glob and grep through the bundled CLI", () => {
+  const calls = [
+    toolUse("files", "glob", { path: "fixtures", pattern: "*.mjs" }),
+    toolUse("matches", "grep", { path: "fixtures", include: "mjs", pattern: "^let requestCount" }),
+  ];
+  const result = runCLI([{ stop_reason: "tool_use", content: calls }, answer("完成")]);
+  assert.equal(result.status, 0, result.stderr);
+  const [files, matches] = result.requests[1].messages.at(-1).content;
+  assert.equal(files.is_error, undefined, files.content);
+  assert.match(files.content, /fixtures\/mock-deepseek\.mjs/);
+  assert.equal(matches.is_error, undefined, matches.content);
+  assert.match(matches.content, /fixtures\/mock-deepseek\.mjs:\d+: let requestCount = 0/);
 });
 
 test("read_file returns text and reports a missing file in the same tool batch", (t) => {

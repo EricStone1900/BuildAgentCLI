@@ -2,18 +2,40 @@ import type Anthropic from "@anthropic-ai/sdk";
 import type { ToolResult } from "./messages.js";
 import type { Tool, ToolContext } from "./tool.js";
 
+export interface ToolRegistryOptions {
+  readonly readOnly?: boolean;
+}
+
 export class ToolRegistry {
   private readonly tools = new Map<string, Tool>();
 
-  constructor(tools: readonly Tool[]) {
+  constructor(tools: readonly Tool[], { readOnly = false }: ToolRegistryOptions = {}) {
+    const registeredNames = new Set<string>();
     for (const tool of tools) {
-      if (this.tools.has(tool.name)) throw new Error(`工具重复注册：${tool.name}。`);
-      this.tools.set(tool.name, tool);
+      if (registeredNames.has(tool.name)) throw new Error(`工具重复注册：${tool.name}。`);
+      registeredNames.add(tool.name);
+      if (!readOnly || tool.isReadOnly === true) this.tools.set(tool.name, tool);
     }
   }
 
+  getAll(): Tool[] {
+    return Array.from(this.tools.values());
+  }
+
+  getReadOnly(): Tool[] {
+    return this.getAll().filter((tool) => tool.isReadOnly === true);
+  }
+
+  getWritable(): Tool[] {
+    return this.getAll().filter((tool) => tool.isReadOnly !== true);
+  }
+
+  get(name: string): Tool | undefined {
+    return this.tools.get(name);
+  }
+
   toApiTools(): Anthropic.Tool[] {
-    return Array.from(this.tools.values(), ({ name, schema }) => ({
+    return this.getAll().map(({ name, schema }) => ({
       name,
       description: schema.description,
       input_schema: schema.input_schema,
@@ -26,7 +48,7 @@ export class ToolRegistry {
     abortSignal?.throwIfAborted();
 
     try {
-      const tool = this.tools.get(name);
+      const tool = this.get(name);
       if (!tool) throw new Error(`未知工具：${name}。`);
       const content = await tool.call(input, context);
       abortSignal?.throwIfAborted();
