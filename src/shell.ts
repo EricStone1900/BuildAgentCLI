@@ -54,7 +54,9 @@ export async function execShell(
   command: string,
   timeoutMs = DEFAULT_CONFIG.shellTimeoutMs,
   maxOutputBytes = DEFAULT_CONFIG.shellMaxOutputBytes,
+  { cwd, signal }: { cwd?: string; signal?: AbortSignal } = {},
 ): Promise<ShellResult> {
+  signal?.throwIfAborted();
   const failure = (error: string): ShellResult => ({
     stdout: "", stderr: "", exitCode: 1, timedOut: false, error,
   });
@@ -71,6 +73,7 @@ export async function execShell(
   return new Promise((resolve) => {
     // 在 Unix 上创建独立进程组，使终止信号可以发送给同组的派生进程。
     const child = spawn("/bin/sh", ["-c", command], {
+      cwd,
       detached: true,
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -99,6 +102,7 @@ export async function execShell(
       clearTimeout(killTimer);
       process.off("SIGINT", interrupt);
       process.off("SIGTERM", terminate);
+      signal?.removeEventListener("abort", interrupt);
       resolve({
         stdout: stdout.text(),
         stderr: stderr.text(),
@@ -130,6 +134,7 @@ export async function execShell(
     const timeout = setTimeout(() => stop("timeout"), timeoutMs);
     process.on("SIGINT", interrupt);
     process.on("SIGTERM", terminate);
+    signal?.addEventListener("abort", interrupt, { once: true });
 
     child.stdout.on("data", stdout.append);
     child.stderr.on("data", stderr.append);

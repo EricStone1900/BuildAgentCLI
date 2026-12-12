@@ -20,13 +20,6 @@ const responses = JSON.parse(process.env.MOCK_DEEPSEEK_RESPONSES);
 let requestCount = 0;
 
 globalThis.fetch = async (_url, { body, signal }) => {
-  const toolOutput = process.env.MOCK_TOOL_OUTPUT;
-  if (toolOutput !== undefined) {
-    process.cwd = () => {
-      if (process.env.MOCK_TRACE_TOOL === "1") console.error("[mock tool] cwd");
-      return toolOutput;
-    };
-  }
   console.error(`[mock request] ${body}`);
   const response = responses[requestCount++];
   if (response === "interrupt") {

@@ -9,7 +9,8 @@ import {
   toApiMessages,
   type AgentMessage,
 } from "./messages.js";
-import { runTool, tools } from "./tools.js";
+import type { ToolRegistry } from "./tool-registry.js";
+import type { ToolContext } from "./tool.js";
 
 export class Agent {
   private readonly history: AgentMessage[] = [];
@@ -17,6 +18,8 @@ export class Agent {
 
   constructor(
     private readonly client: Pick<ReturnType<typeof createDeepSeekClient>, "completeMessage">,
+    private readonly toolRegistry: ToolRegistry,
+    private readonly cwd: string,
     private readonly maxTurns = DEFAULT_CONFIG.maxTurns,
   ) {}
 
@@ -31,8 +34,10 @@ export class Agent {
     this.history.push({ type: "user", role: "user", content: prompt, timestamp: Date.now() });
     let turns = 0;
     let completed = false;
+    const toolContext: ToolContext = { cwd: this.cwd, abortSignal: signal };
 
     try {
+      const tools = this.toolRegistry.toApiTools();
       while (turns < this.maxTurns) {
         signal?.throwIfAborted();
         turns++;
@@ -69,7 +74,7 @@ export class Agent {
         const toolResults = [];
         for (const call of toolCalls) {
           signal?.throwIfAborted();
-          toolResults.push(await runTool(call));
+          toolResults.push(await this.toolRegistry.execute(call, toolContext));
         }
         signal?.throwIfAborted();
 

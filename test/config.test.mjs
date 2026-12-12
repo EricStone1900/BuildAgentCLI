@@ -117,3 +117,42 @@ test("exec applies configured timeout and output limits with CLI overrides", { s
   assert.equal(timedOut.status, 124, timedOut.stderr);
   assert.match(timedOut.stderr, /命令超过 75 毫秒/);
 });
+
+test("agent executes bash in the project directory with the configured shell limits", {
+  skip: process.platform === "win32",
+}, (t) => {
+  const { run, cwd, projectFile } = setup(t);
+  writeFileSync(projectFile, JSON.stringify({ shellTimeoutMs: 150, shellMaxOutputBytes: 3 }));
+  writeFileSync(join(cwd, "input.txt"), "abcdef");
+  const calls = [
+    ["success", { command: "cat input.txt; printf uvwxyz >&2" }],
+    ["dangerous", { command: "printf '%s' 'shutdown'" }],
+    ["invalid", { command: "pwd", timeout: 500 }],
+    ["failed", { command: "printf bad >&2; exit 7" }],
+    ["timeout", { command: "sleep 2" }],
+  ].map(([id, input]) => ({ type: "tool_use", id, name: "bash", input }));
+  const result = run(["agent", "检查"], {
+    variables: { DS_API_KEY: "test-key" },
+    responses: [
+      { stop_reason: "tool_use", content: calls },
+      { stop_reason: "end_turn", content: [{ type: "text", text: "完成" }] },
+    ],
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  const requests = [...result.stderr.matchAll(/^\[mock request\] (.+)$/gm)].map(([, body]) => JSON.parse(body));
+  assert.equal(requests.length, 2);
+  const bash = requests[0].tools.find(({ name }) => name === "bash");
+  assert.deepEqual(bash.input_schema.required, ["command"]);
+  assert.equal(bash.input_schema.additionalProperties, false);
+
+  const [success, dangerous, invalid, failed, timeout] = requests[1].messages.at(-1).content;
+  assert.equal(success.tool_use_id, "success");
+  assert.equal(success.is_error, undefined);
+  assert.match(success.content, /^exit code: 0\nstdout:\nabc\n\[输出已截断\]\n\nstderr:\nuvw\n\[输出已截断\]/);
+  for (const output of [dangerous, invalid, failed, timeout]) assert.equal(output.is_error, true);
+  assert.match(dangerous.content, /^exit code: 1\n\[安全拦截\]/);
+  assert.match(invalid.content, /bash 只接受一个非空字符串参数/);
+  assert.match(failed.content, /^exit code: 7\nstderr:\nbad$/);
+  assert.match(timeout.content, /^exit code: 124\n\[超时\] 命令超过 150 毫秒/);
+});

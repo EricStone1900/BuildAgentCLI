@@ -60,11 +60,23 @@ jackcli --version
 
 ```sh
 jackcli agent "请调用工具并告诉我当前工作目录的绝对路径"
+jackcli agent "请用 bash 工具执行 ls -1，并总结当前目录的文件"
 ```
 
-`agent` 在一次任务中可多次请求 DeepSeek。模型可以调用 `get_working_directory` 获取当前工作目录，也可以调用 `read_file` 读取本地 UTF-8 文本。`read_file` 接受绝对路径或相对于当前目录的路径，最多返回 10,000 字节，文件内容会发送给 DeepSeek。每次任务默认最多请求模型 10 次，可按 Ctrl+C 中断。
+`agent` 在一次任务中可多次请求 DeepSeek。每次任务默认最多请求模型 10 次，可按 Ctrl+C 中断。
 
-单条工具结果与同一轮的工具输出总量都以 10,000 字符为上限。超出时会截断内容，预算用完后为后续调用回传简短提示。最终回答写入 stdout，对话记录、工具摘要和累计用量写入 stderr。
+- `get_working_directory` 获取当前工作目录的绝对路径。
+- `read_file` 读取本地 UTF-8 文本，接受绝对路径或相对于当前目录的路径，最多返回 10,000 字节。返回的内容会发送给 DeepSeek。
+- `bash` 接收一个 `command` 字符串，通过与 `jackcli exec` 相同的执行器，在 Agent 的工作目录用 `/bin/sh` 运行命令。执行器在启动前检查危险命令，工具将退出码和捕获的输出回传给 DeepSeek。
+
+`bash` 使用 [配置](#配置) 中的 `shellTimeoutMs` 和 `shellMaxOutputBytes`。可通过项目或全局 JSON 配置设置，也可用环境变量覆盖。默认每条命令超时 30 秒，stdout 和 stderr 各最多保留 1 MiB。下面的示例把超时设为 5 秒，并把每个输出流的上限设为 4,096 字节。
+
+```sh
+JACKCLI_SHELL_TIMEOUT_MS=5000 JACKCLI_SHELL_MAX_OUTPUT_BYTES=4096 \
+  jackcli agent "请用 bash 工具执行 ls -1，并总结当前目录的文件"
+```
+
+执行器先按字节限制捕获的 shell 输出。Agent 在回传所有工具结果时还会应用字符预算，单条结果与同一轮的工具输出总量均以 10,000 字符为上限。超出时会截断内容，预算用完后为后续调用回传简短提示。最终回答写入 stdout，对话记录、工具摘要和累计用量写入 stderr。
 
 ## 执行本地命令
 

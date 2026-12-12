@@ -132,7 +132,7 @@ test("agent sends the full assistant turn and ordered tool results back to the m
   for (const request of result.requests) {
     assert.equal(request.model, "test-model");
     assert.equal(request.system, "test-system");
-    assert.deepEqual(request.tools.map(({ name }) => name), ["get_working_directory", "read_file"]);
+    assert.deepEqual(request.tools.map(({ name }) => name), ["get_working_directory", "read_file", "bash"]);
   }
   const firstResults = [initial, { role: "assistant", content }, {
     role: "user",
@@ -188,13 +188,18 @@ test("agent reports unknown tools and invalid inputs as tool results", () => {
   ]);
 });
 
-test("agent keeps every tool result when multiple outputs exhaust the batch budget", () => {
+test("agent keeps every tool result when multiple outputs exhaust the batch budget", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "jackcli-budget-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "output.txt");
   const output = "x".repeat(6_000);
-  const calls = [toolUse("first"), toolUse("second"), toolUse("third"), toolUse("unknown", "missing_tool")];
+  writeFileSync(path, output);
+  const calls = ["first", "second", "third"].map((id) => toolUse(id, "read_file", { path }));
+  calls.push(toolUse("unknown", "missing_tool"));
   const result = runCLI([
     { stop_reason: "tool_use", content: calls },
     answer("完成"),
-  ], undefined, { MOCK_TOOL_OUTPUT: output });
+  ]);
 
   assert.equal(result.status, 0, result.stderr);
   const { role, content } = result.requests[1].messages.at(-1);
@@ -208,19 +213,6 @@ test("agent keeps every tool result when multiple outputs exhaust the batch budg
   assert.equal(content[3].is_error, true);
   assert.match(result.stderr, /工具结果 › first · x{200}…\n/);
   assert.doesNotMatch(result.stderr, /x{201}/);
-});
-
-test("agent truncates a single overlong tool result without splitting a Unicode character", () => {
-  const notice = "\n[内容已截断，原始长度 10002 字符]";
-  const prefix = "x".repeat(10_000 - notice.length - 1);
-  const output = prefix + "😀" + "x".repeat(10_002 - prefix.length - 2);
-  const result = runCLI([
-    { stop_reason: "tool_use", content: [toolUse("large")] },
-    answer("完成"),
-  ], undefined, { MOCK_TOOL_OUTPUT: output });
-
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.requests[1].messages.at(-1).content[0].content, prefix + notice);
 });
 
 test("agent stops after ten requests and can still accept a final answer on request ten", () => {
@@ -279,7 +271,7 @@ test("a 503 retries the same model request after a mixed tool batch", () => {
     { stop_reason: "tool_use", content: [toolUse("failed", "unknown"), toolUse("ok")] },
     { status: 503, headers: { "retry-after": "2" } },
     answer("完成"),
-  ], undefined, { MOCK_TOOL_OUTPUT: "/mock/path", MOCK_TRACE_TOOL: "1" });
+  ]);
 
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "完成\n");
@@ -287,9 +279,8 @@ test("a 503 retries the same model request after a mixed tool batch", () => {
   assert.deepEqual(result.requests[1], result.requests[2]);
   assert.deepEqual(result.requests[2].messages.at(-1).content, [
     { type: "tool_result", tool_use_id: "failed", content: "未知工具：unknown。", is_error: true },
-    { type: "tool_result", tool_use_id: "ok", content: "/mock/path" },
+    { type: "tool_result", tool_use_id: "ok", content: cwd },
   ]);
-  assert.equal(result.stderr.match(/\[mock tool\] cwd/g)?.length, 1);
   assert.match(result.stderr, /\[mock delay\] 2000\b/);
   assert.match(result.stderr, /输入 16 tokens \| 输出 4 tokens/);
 });

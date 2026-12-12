@@ -3,6 +3,8 @@
 import { createRequire } from "node:module";
 import { Command } from "commander";
 import { Agent } from "./agent/agent.js";
+import { ToolRegistry } from "./agent/tool-registry.js";
+import { createDefaultTools } from "./agent/tools.js";
 import { printReply, runChat, runConversation } from "./chat.js";
 import { createDeepSeekClient } from "./deepseek.js";
 import { formatConfig, loadConfig } from "./config.js";
@@ -73,7 +75,8 @@ program
 
     const config = configForCommand(command);
     const client = createClient(config);
-    const agent = new Agent(client, config.values.maxTurns);
+    const registry = new ToolRegistry(createDefaultTools(config.values));
+    const agent = new Agent(client, registry, process.cwd(), config.values.maxTurns);
     if (!prompt) {
       await runConversation(async (input, signal) => {
         console.log(await agent.run(input, signal));
