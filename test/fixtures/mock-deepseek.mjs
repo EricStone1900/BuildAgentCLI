@@ -1,9 +1,30 @@
+import { createRequire, syncBuiltinESMExports } from "node:module";
+
+const timers = createRequire(import.meta.url)("node:timers/promises");
+const realDelay = timers.setTimeout;
+timers.setTimeout = async (milliseconds, value, options) => {
+  console.error(`[mock delay] ${milliseconds}`);
+  if (process.env.MOCK_INTERRUPT_BACKOFF === "1") {
+    const pending = realDelay(milliseconds, value, options);
+    process.kill(process.pid, "SIGINT");
+    return pending;
+  }
+  options?.signal?.throwIfAborted();
+  return value;
+};
+syncBuiltinESMExports();
+
 const responses = JSON.parse(process.env.MOCK_DEEPSEEK_RESPONSES);
 let requestCount = 0;
 
 globalThis.fetch = async (_url, { body, signal }) => {
   const toolOutput = process.env.MOCK_TOOL_OUTPUT;
-  if (toolOutput !== undefined) process.cwd = () => toolOutput;
+  if (toolOutput !== undefined) {
+    process.cwd = () => {
+      if (process.env.MOCK_TRACE_TOOL === "1") console.error("[mock tool] cwd");
+      return toolOutput;
+    };
+  }
   console.error(`[mock request] ${body}`);
   const response = responses[requestCount++];
   if (response === "interrupt") {
@@ -13,8 +34,11 @@ globalThis.fetch = async (_url, { body, signal }) => {
     });
   }
 
-  if (response === "error" || response === undefined) {
-    return Response.json({ error: { message: "Mock request failed" } }, { status: 500 });
+  if (response?.status || response === undefined) {
+    return Response.json({ error: { message: "Mock request failed" } }, {
+      status: response?.status ?? 500,
+      headers: response?.headers,
+    });
   }
 
   return Response.json({

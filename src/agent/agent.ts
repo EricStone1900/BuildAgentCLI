@@ -63,10 +63,17 @@ export class Agent {
         // 最后一轮若仍请求工具，下一轮已无法把结果发给模型。
         if (turns === MAX_TURNS) break;
 
+        const toolResults = [];
+        for (const call of toolCalls) {
+          signal?.throwIfAborted();
+          toolResults.push(await runTool(call));
+        }
+        signal?.throwIfAborted();
+
         this.history.push({
           type: "tool_result",
           role: "user",
-          content: limitToolResults(toolCalls.map(runTool)),
+          content: limitToolResults(toolResults),
           timestamp: Date.now(),
         });
       }

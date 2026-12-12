@@ -64,7 +64,9 @@ program
       throw new Error('请提供问题，例如 jackcli ask "什么是 AI Agent？"。');
     }
     const client = createClientForCommand(command);
-    printReply(await client.complete([{ role: "user", content: prompt }]));
+    await runUntilInterrupted("请求已中断。", async (signal) => {
+      printReply(await client.complete([{ role: "user", content: prompt }], signal));
+    });
   });
 
 program
@@ -84,20 +86,26 @@ program
       return;
     }
 
-    const controller = new AbortController();
-    const interrupt = () => controller.abort();
-    process.on("SIGINT", interrupt);
-
-    try {
-      console.log(await agent.run(prompt, controller.signal));
-    } catch (error) {
-      if (!controller.signal.aborted) throw error;
-      console.error("Agent 已中断。");
-      process.exitCode = 130;
-    } finally {
-      process.off("SIGINT", interrupt);
-    }
+    await runUntilInterrupted("Agent 已中断。", async (signal) => {
+      console.log(await agent.run(prompt, signal));
+    });
   });
+
+async function runUntilInterrupted(message: string, run: (signal: AbortSignal) => Promise<void>) {
+  const controller = new AbortController();
+  const interrupt = () => controller.abort();
+  process.on("SIGINT", interrupt);
+
+  try {
+    await run(controller.signal);
+  } catch (error) {
+    if (!controller.signal.aborted) throw error;
+    console.error(message);
+    process.exitCode = 130;
+  } finally {
+    process.off("SIGINT", interrupt);
+  }
+}
 
 program
   .command("exec <command>")

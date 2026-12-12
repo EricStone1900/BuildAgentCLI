@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { realpathSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, relative } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -85,7 +87,7 @@ test("agent sends the full assistant turn and ordered tool results back to the m
   for (const request of result.requests) {
     assert.equal(request.model, "test-model");
     assert.equal(request.system, "test-system");
-    assert.deepEqual(request.tools.map(({ name }) => name), ["get_working_directory"]);
+    assert.deepEqual(request.tools.map(({ name }) => name), ["get_working_directory", "read_file"]);
   }
   const firstResults = [initial, { role: "assistant", content }, {
     role: "user",
@@ -97,6 +99,31 @@ test("agent sends the full assistant turn and ordered tool results back to the m
     { role: "assistant", content: [toolUse("call_3")] },
     { role: "user", content: [{ type: "tool_result", tool_use_id: "call_3", content: cwd }] },
   ]);
+});
+
+test("read_file returns text and reports a missing file in the same tool batch", (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "jackcli-read-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const file = join(directory, "hello.txt");
+  const content = "你好，世界\n";
+  writeFileSync(file, content);
+  const missing = join(directory, "nonexistent.txt");
+  const result = runCLI([
+    { stop_reason: "tool_use", content: [
+      toolUse("read", "read_file", { path: relative(cwd, file) }),
+      toolUse("missing", "read_file", { path: missing }),
+    ] },
+    answer("读取完成"),
+  ]);
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.requests.length, 2);
+  const [read, failed] = result.requests[1].messages.at(-1).content;
+  assert.deepEqual(read, { type: "tool_result", tool_use_id: "read", content });
+  assert.equal(failed.tool_use_id, "missing");
+  assert.equal(failed.is_error, true);
+  assert.match(failed.content, /ENOENT/);
+  assert.ok(failed.content.includes(missing));
 });
 
 test("agent reports unknown tools and invalid inputs as tool results", () => {
@@ -112,7 +139,7 @@ test("agent reports unknown tools and invalid inputs as tool results", () => {
   const results = result.requests[1].messages.at(-1).content;
   assert.deepEqual(results, [
     { type: "tool_result", tool_use_id: "unknown", content: "未知工具：missing_tool。", is_error: true },
-    { type: "tool_result", tool_use_id: "invalid", content: "get_working_directory 的参数必须是空对象。", is_error: true },
+    { type: "tool_result", tool_use_id: "invalid", content: "get_working_directory 的参数必须是空对象 {}。", is_error: true },
   ]);
 });
 
@@ -192,7 +219,7 @@ test("agent exits on truncation, an invalid tool response, or an API error", () 
   for (const [response, expectedError] of [
     [{ stop_reason: "max_tokens", content: [toolUse("call_1")] }, /token 限制/],
     [{ stop_reason: "tool_use", content: [] }, /未返回工具调用内容/],
-    ["error", /HTTP 500/],
+    [{ status: 400 }, /HTTP 400/],
   ]) {
     const result = runCLI([response]);
     assert.equal(result.status, 1);
@@ -200,6 +227,82 @@ test("agent exits on truncation, an invalid tool response, or an API error", () 
     assert.equal(result.stdout, "");
     assert.match(result.stderr, expectedError);
   }
+});
+
+test("a 503 retries the same model request after a mixed tool batch", () => {
+  const result = runCLI([
+    { stop_reason: "tool_use", content: [toolUse("failed", "unknown"), toolUse("ok")] },
+    { status: 503, headers: { "retry-after": "2" } },
+    answer("完成"),
+  ], undefined, { MOCK_TOOL_OUTPUT: "/mock/path", MOCK_TRACE_TOOL: "1" });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "完成\n");
+  assert.equal(result.requests.length, 3);
+  assert.deepEqual(result.requests[1], result.requests[2]);
+  assert.deepEqual(result.requests[2].messages.at(-1).content, [
+    { type: "tool_result", tool_use_id: "failed", content: "未知工具：unknown。", is_error: true },
+    { type: "tool_result", tool_use_id: "ok", content: "/mock/path" },
+  ]);
+  assert.equal(result.stderr.match(/\[mock tool\] cwd/g)?.length, 1);
+  assert.match(result.stderr, /\[mock delay\] 2000\b/);
+  assert.match(result.stderr, /输入 16 tokens \| 输出 4 tokens/);
+});
+
+test("ask fails immediately on 401", () => {
+  const result = runCLI([{ status: 401 }], ["ask", prompt]);
+  assert.equal(result.status, 1);
+  assert.equal(result.requests.length, 1);
+  assert.match(result.stderr, /HTTP 401.*DS_API_KEY/);
+  assert.doesNotMatch(result.stderr, /\[mock delay\]/);
+});
+
+test("repeated 429 responses exhaust three retries with exponential backoff", () => {
+  const result = runCLI(Array.from({ length: 4 }, () => ({ status: 429 })));
+  assert.equal(result.status, 1);
+  assert.equal(result.requests.length, 4);
+  assert.match(result.stderr, /HTTP 429.*请稍后重试/);
+  const delays = [...result.stderr.matchAll(/\[mock delay\] (\d+)/g)].map((match) => Number(match[1]));
+  assert.equal(delays.length, 3);
+  for (const [index, delay] of delays.entries()) {
+    const base = 1000 * 2 ** index;
+    assert.ok(delay >= base && delay < base + 1000, result.stderr);
+  }
+});
+
+test("Retry-After above the waiting limit ends the request without retrying", () => {
+  const result = runCLI([{ status: 429, headers: { "retry-after": "31" } }]);
+  assert.equal(result.status, 1);
+  assert.equal(result.requests.length, 1);
+  assert.match(result.stderr, /超过 30 秒/);
+  assert.doesNotMatch(result.stderr, /\[mock delay\]/);
+});
+
+test("ask cancels during backoff and exits with status 130", () => {
+  const result = runCLI([{ status: 503 }], ["ask", prompt], { MOCK_INTERRUPT_BACKOFF: "1" });
+  assert.equal(result.status, 130);
+  assert.equal(result.requests.length, 1);
+  assert.equal(result.stdout, "");
+  assert.match(result.stderr, /\[mock delay\]/);
+  assert.match(result.stderr, /请求已中断/);
+});
+
+test("interactive agent accepts another prompt after retry exhaustion and drops the failed turn", () => {
+  const result = runCLI([
+    answer("第一轮完成"),
+    { stop_reason: "tool_use", content: [toolUse("discarded")] },
+    ...Array.from({ length: 4 }, () => ({ status: 503 })),
+    answer("第三轮完成"),
+  ], ["agent"], {}, "第一轮\n失败轮\n第三轮\nexit\n");
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "第一轮完成\n第三轮完成\n");
+  assert.match(result.stderr, /DeepSeek 请求失败（HTTP 503）/);
+  assert.deepEqual(result.requests.at(-1).messages, [
+    { role: "user", content: "第一轮" },
+    { role: "assistant", content: [textBlock("第一轮完成")] },
+    { role: "user", content: "第三轮" },
+  ]);
 });
 
 test("agent cancels the request on SIGINT and exits with status 130", () => {

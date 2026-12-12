@@ -1,4 +1,5 @@
 import Anthropic from "@anthropic-ai/sdk";
+import { withRetry } from "./retry.js";
 
 export type ChatMessage = {
   role: "user" | "assistant";
@@ -54,7 +55,7 @@ export function createDeepSeekClient(
     tools?: Anthropic.Tool[],
   ): Promise<Anthropic.Message> {
     try {
-      return await client.messages.create(
+      return await withRetry(() => client.messages.create(
         {
           model: modelName,
           max_tokens: 1024,
@@ -64,8 +65,9 @@ export function createDeepSeekClient(
           tools,
         },
         { signal },
-      );
+      ), signal);
     } catch (error) {
+      signal?.throwIfAborted();
       if (error instanceof Anthropic.APIConnectionTimeoutError) {
         throw new Error("DeepSeek 请求超时，请重试。");
       }
@@ -73,12 +75,11 @@ export function createDeepSeekClient(
         throw new Error("无法连接 DeepSeek，请检查网络后重试。");
       }
       if (error instanceof Anthropic.APIError && error.status !== undefined) {
-        const hint =
-          error.status === 401 || error.status === 403
-            ? "请检查 DS_API_KEY 和 API 访问权限。"
-            : error.status === 429
-              ? "请求过于频繁，请稍后重试。"
-              : "请检查 DeepSeek 配置或稍后重试。";
+        let hint = "请检查 DeepSeek 配置或稍后重试。";
+        if (error.status === 401 || error.status === 403) hint = "请检查 DS_API_KEY 和 API 访问权限。";
+        if (error.status === 429) hint = "请求过于频繁，请稍后重试。";
+        if (error.status === 404) hint = "请检查模型名称和 API 地址。";
+        if (error.status === 400 || error.status === 422) hint = "请检查模型名称及请求参数。";
         throw new Error(`DeepSeek 请求失败（HTTP ${error.status}）。${hint}`);
       }
       throw error;
