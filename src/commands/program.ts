@@ -1,12 +1,12 @@
 import { Command } from "commander";
 import { enableProfile, profileCheckpoint } from "../perf.js";
 
-type ChatOptions = { model?: string; system?: string; maxTurns?: string };
+type ChatOptions = { model?: string; system?: string; maxTurns?: string; taskMode?: string };
 type AgentOptions = ChatOptions & { readOnly?: boolean; thinking: boolean };
 
 function configForCommand(command: Command) {
-  const { model, system, maxTurns } = command.optsWithGlobals<ChatOptions>();
-  return import("../config.js").then(({ loadConfig }) => loadConfig({ model, systemPrompt: system, maxTurns }));
+  const { model, system, maxTurns, taskMode } = command.optsWithGlobals<ChatOptions>();
+  return import("../config.js").then(({ loadConfig }) => loadConfig({ model, systemPrompt: system, maxTurns, taskMode }));
 }
 
 export async function runProgram(version: string) {
@@ -50,6 +50,7 @@ export async function runProgram(version: string) {
     .description("运行可调用工具的 Agent")
     .option("--max-turns <轮次>", "设置 Agent 最大模型轮次")
     .option("--no-thinking", "关闭 Agent 思考模式")
+    .option("--task-mode <模式>", "规划模式，todo 内存清单或 task 持久化任务图")
     .option("--read-only", "仅启用只读工具")
     .helpOption("-h, --help", "显示帮助")
     .action(async (words: string[] = [], { readOnly, thinking }: AgentOptions, command: Command) => {

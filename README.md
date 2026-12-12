@@ -67,6 +67,7 @@ npm run benchmark:startup -- --samples 20 --baseline /path/to/baseline/dist/cli.
 | --- | --- | --- | --- |
 | `model` | `-m, --model` | `MODEL_NAME` | `deepseek-flash` |
 | `systemPrompt` | `-s, --system` | `JACKCLI_SYSTEM_PROMPT` | 未设置 |
+| `taskMode` | `agent --task-mode` | `JACKCLI_TASK_MODE` | `todo` |
 | `maxTurns` | `agent --max-turns` | `JACKCLI_MAX_TURNS` | 10 |
 | `contextWindowTokens` | — | `JACKCLI_CONTEXT_WINDOW_TOKENS` | 200,000 |
 | `autoCompactBuffer` | — | `JACKCLI_AUTO_COMPACT_BUFFER` | 13,000 |
@@ -88,7 +89,7 @@ jackcli agent "请用 bash 工具执行 ls -1，并总结当前目录的文件"
 
 `agent` 在一次任务中可多次请求 DeepSeek。每次任务默认最多请求模型 10 次，可按 Ctrl+C 中断。
 
-未配置 `systemPrompt` 时，Agent 按身份、工具指南、回复规范和环境四段生成系统提示词。工具指南来自实际启用的工具，环境段包含平台、架构、工作目录、本地日期和时区等运行信息。同一任务内的模型请求和重试复用同一份提示词。设置 `--system` 或配置项 `systemPrompt` 会完整覆盖默认提示词，显式空字符串也会生效。
+未配置 `systemPrompt` 时，Agent 按身份、工具指南、回复规范和环境四段生成系统提示词。工具指南来自实际启用的工具，环境段包含平台、架构、工作目录、本地日期和时区等运行信息。工具集合保持不变时，同一任务内的模型请求和重试复用同一份提示词。设置 `--system` 或配置项 `systemPrompt` 会完整覆盖默认提示词，显式空字符串也会生效。
 
 在终端直接运行 `jackcli agent` 会启动 Ink 界面。输入任务后按 Enter 提交，工具调用和结果会随执行进度显示。空闲时可按 Esc、Ctrl+D 或输入 `exit` 退出。输入 `/history`、`/config` 或 `/cost` 可查看会话信息。
 
@@ -126,7 +127,78 @@ Ink 会预览最近 120 个思考字符，收到完整思考块后自动折叠�
 
 向上滚动终端可查看当前会话的对话。消息列表会区分用户输入、助手回答、工具调用和工具结果。助手回答中的反引号围栏代码块会带边框，工具结果最多显示前 5 行的摘要。输入 `/history` 可查看发送给模型的消息结构。
 
-交互模式下输入 `/tools` 可查看当前可用的工具、用途、读写权限和并发属性。使用 `--read-only` 时，模型只能调用 `get_working_directory`、`read_file`、`glob` 和 `grep`。该选项适用于交互和单次任务。
+交互模式下输入 `/tools` 可查看当前可用的工具、用途、读写权限和并发属性。使用 `--read-only` 时，模型可以查询目录、读取和搜索文件、发现和加载技能，以及维护内存清单或查询持久化任务。文件写入、Bash、普通子 Agent 委派和持久化任务写入均禁用。该选项适用于交互和单次任务。
+
+### 规划与任务进度
+
+默认使用 `todo` 内存清单。默认提示词引导模型在复杂任务开始前规划，简单问题可以直接回答。是否规划由模型判断。自定义 `--system` 会覆盖这段引导，工具仍会校验状态和权限。
+
+```sh
+jackcli agent "先拆解任务，再逐项分析 CLI 的启动过程并验证结论"
+jackcli agent --task-mode task "列出已有任务，给尚未完成的工作建立依赖关系"
+jackcli agent --task-mode task --read-only "查看哪些任务已解除阻塞"
+```
+
+| 模式 | 模型工具 | 状态范围 |
+| --- | --- | --- |
+| `todo` | `todo_write` | 每个 Agent 独立，全部完成后清空 |
+| `task` | `task_create`、`task_update`、`task_list`、按需启用的 `task_get` | 当前工作目录共享，保留完成记录，可跨会话恢复 |
+
+两组工具互斥。状态从 `pending` 到 `in_progress` 再到 `completed`，暂停时可从 `in_progress` 退回 `pending`。Todo 同时最多一项进行中。首次调用可直接将第一项设为进行中。默认全量替换，使用 `merge: true` 后可以只传变化的 ID 和状态，新增项仍需填写内容。以下两行代表两次模型工具输入。
+
+```jsonl
+{"todos":[{"id":"a","content":"分析入口","status":"in_progress"},{"id":"b","content":"验证启动","status":"pending"}]}
+{"merge":true,"todos":[{"id":"a","status":"completed"},{"id":"b","status":"in_progress"}]}
+```
+
+Ink 在输入框上方显示进度。纯文本模式把进度写入 stderr。
+
+```text
+任务 1/2
+✓ 分析入口
+◉ 验证启动
+```
+
+Task 模式下，创建任务要提供 `title` 和 `description`。如果任务 2 依赖任务 1，给任务 2 设置 `"blockedBy":["1"]`，系统会在任务 1 的 `blocks` 中加入 `"2"`。更新任一侧的数组会替换该侧依赖，空数组会清除该侧依赖。缺失依赖、循环和提前开工会被拒绝。可用 `assignee` 标注负责人。领取任务后，只有领取它的 Agent 可以更新其执行状态。
+
+记录保存在当前目录的 `.jackcli/tasks/`，每项一个 JSON 文件，`metadata.json` 记录下一个 ID 和版本。写操作持有目录锁。中断时留下的 `pending.json` 是已提交的完整快照，读取立即可见，下一次写入会补齐各文件。请保留这些文件并避免提交到版本库，任务描述可能包含敏感信息。重启后会根据本机进程存活情况识别中断的任务，将其视为待处理。不会自动重放命令。
+
+### 子 Agent 与后台任务
+
+模型通过 `agent` 委派独立工作。子 Agent 有独立的消息历史、上下文压缩和 Todo，共享当前工作目录、模型、会话费用和持久化任务图。共享目录中的改动立即对其他 Agent 可见，建议把并行写入分配给不同文件。子 Agent 最多请求模型 8 轮，主 Agent 的上限更低时沿用较低值。子 Agent 无法再调用 `agent`。Skill fork 等创建子上下文的操作最多嵌套 3 层。
+
+```jsonl
+{"task":"检查项目中的测试入口，报告文件位置","readOnly":true}
+{"task":"分析各模块的依赖关系","runInBackground":true}
+```
+
+同步调用会等待子 Agent 返回，并跟随父请求取消。后台调用立即返回 `agentId`，默认只读，最多同时运行 3 个。Task 模式还会返回 `taskId`，传入已有的待处理任务 ID 可直接领取，省略时自动创建。调度器负责更新任务记录。子 Agent 正常返回后标记完成，调用失败或取消时释放为待处理。完成状态表示执行流程结束，具体结果请核对返回内容。
+
+后台任务有独立取消信号。模型可以单独调用 `agent` 并只传 `{"cancelAgentId":"返回的 agentId"}`。结果会显示在终端，并通过 `task-notification` 随主 Agent 的下一次请求送达。交互会话退出时会取消仍在运行的后台任务，单次调用会等待已启动的后台任务结束。Ctrl+C 中止并退出。后台进程不会跨 CLI 重启继续执行。
+
+### 按需加载技能
+
+模型通过 `tool_search` 按关键词搜索，或传入 `{"query":"select:skill"}` 精确启用工具。匹配的声明从下一轮请求起出现在当前 Agent 的工具列表中。`task_get` 使用相同机制。搜索不会扩大权限。
+
+调用 `skill` 时传入空对象可列出本地技能。按名称或目录名匹配，优先顺序为当前目录的 `SKILL.md`、`.skills/<名称>/SKILL.md`、`.jackcli/skills/<名称>/SKILL.md` 和个人目录的 `~/.jackcli/skills/<名称>/SKILL.md`。示例文件 `.skills/review/SKILL.md` 如下。
+
+```markdown
+---
+name: review
+description: 检查变更与回归风险
+mode: inline
+---
+
+检查变更涉及的调用点，根据已有测试报告缺失的边界用例。
+```
+
+YAML 头可省略，默认从 Markdown 一级标题和首段提取名称和描述。技能正文不会写入系统提示词。
+
+- `inline` 通过工具结果返回正文。
+- `fork` 在隔离的子 Agent 中执行技能，可通过 `task` 指定目标，父 Agent 收到执行结果。只读权限会继承。
+- `remote` 按名称加载预先信任的 HTTPS 文件。仅接受进程中显式导出的映射，例如 `export JACKCLI_REMOTE_SKILLS='{"review":"https://example.org/review/SKILL.md"}'`。请将示例地址替换为受信任的实际地址。默认关闭，禁止重定向，超时 10 秒。远程内容按工具结果返回。
+
+单份技能文件限 128 KiB。使用前请检查技能来源与指令内容。
 
 ### 工具并行执行
 

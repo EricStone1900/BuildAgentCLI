@@ -3,6 +3,7 @@ import { startPrefetch } from "./prefetch.js";
 import { profileCheckpoint } from "./perf.js";
 
 export type AppConfig = {
+  taskMode: "todo" | "task";
   model: string;
   systemPrompt: string | undefined;
   maxTurns: number;
@@ -17,6 +18,7 @@ export type AppConfig = {
 
 export const MAX_SHELL_TIMEOUT_MS = 2_147_483_647;
 export const DEFAULT_CONFIG: Readonly<AppConfig> = {
+  taskMode: "todo",
   model: "deepseek-flash",
   systemPrompt: undefined,
   maxTurns: 10,
@@ -43,6 +45,13 @@ function integer(value: unknown, maximum = Number.MAX_SAFE_INTEGER): number {
 }
 
 const fields: { [Key in keyof AppConfig]: { env: string; flag?: string; parse: (value: unknown) => AppConfig[Key]; numeric?: true } } = {
+  taskMode: {
+    env: "JACKCLI_TASK_MODE", flag: "--task-mode",
+    parse(value: unknown) {
+      if (value !== "task" && value !== "todo") throw new Error("必须为 todo 或 task");
+      return value;
+    },
+  },
   model: {
     env: "MODEL_NAME", flag: "--model",
     parse(value: unknown) {

@@ -6,6 +6,7 @@ const TOOL_PREVIEW_LIMIT = 200;
 export type ToolResult = Anthropic.ToolResultBlockParam & { content: string };
 
 export type AgentMessage = { timestamp: number } & (
+  | { type: "task_notification"; role: "user"; content: string }
   | { type: "compact_boundary"; role: "user"; content: string }
   | { type: "user"; role: "user"; content: string }
   | {
@@ -30,6 +31,7 @@ function textPrefix(text: string, length: number): string {
 
 export function formatMessage(message: AgentMessage): string {
   const time = new Date(message.timestamp).toLocaleTimeString("zh-CN", { hour12: false });
+  if (message.type === "task_notification") return "";
   if (message.type === "compact_boundary") return `[${time}] 上下文摘要`;
   if (message.type === "user") return `[${time}] 用户 › ${message.content}`;
 
@@ -53,7 +55,7 @@ export function previewToolResult(content: string): string {
 }
 
 export function formatConversationStats(messages: AgentMessage[]): string {
-  const counts = { compact_boundary: 0, user: 0, assistant: 0, tool_result: 0 };
+  const counts = { task_notification: 0, compact_boundary: 0, user: 0, assistant: 0, tool_result: 0 };
   let toolResults = 0;
   let inputTokens = 0;
   let outputTokens = 0;
@@ -72,5 +74,6 @@ export function formatConversationStats(messages: AgentMessage[]): string {
 
   const usage = `输入 ${inputTokens} tokens | 输出 ${outputTokens} tokens | 最后响应停止原因 ${stopReason ?? "未知"}`;
   const countsSummary = `消息 ${messages.length} 条（用户 ${counts.user}，助手 ${counts.assistant}，工具 ${counts.tool_result}，工具结果 ${toolResults} 个）`;
-  return `[消息历史 · ${usage} | ${countsSummary}]`;
+  const notices = counts.task_notification ? ` | 后台通知 ${counts.task_notification} 条` : "";
+  return `[消息历史 · ${usage} | ${countsSummary}${notices}]`;
 }

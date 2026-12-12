@@ -55,7 +55,11 @@ export async function execShell(
   command: string,
   timeoutMs = DEFAULT_CONFIG.shellTimeoutMs,
   maxOutputBytes = DEFAULT_CONFIG.shellMaxOutputBytes,
-  { cwd, signal }: { cwd?: string; signal?: AbortSignal } = {},
+  { cwd, signal, resources }: {
+    cwd?: string;
+    signal?: AbortSignal;
+    resources?: Set<() => void | Promise<void>>;
+  } = {},
 ): Promise<ShellResult> {
   signal?.throwIfAborted();
   const failure = (error: string): ShellResult => ({
@@ -98,7 +102,16 @@ export async function execShell(
       }
     }
 
+    // Shell may exit before a redirected background process in its group.
+    const cleanup = async () => {
+      if (!signalGroup("SIGTERM")) return;
+      await new Promise((resolve) => setTimeout(resolve, KILL_GRACE_MS));
+      signalGroup("SIGKILL");
+    };
+    resources?.add(cleanup);
+
     function finish() {
+      if (resources && !signalGroup(0)) resources.delete(cleanup);
       clearTimeout(timeout);
       clearTimeout(killTimer);
       process.off("SIGINT", interrupt);

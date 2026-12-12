@@ -7,9 +7,29 @@ export interface ToolRegistryOptions {
 }
 
 export class ToolRegistry {
+  readonly readOnly: boolean;
+  private readonly active = new Set<string>();
+  private readonly pending = new Set<string>();
   private readonly tools = new Map<string, Tool>();
 
+  private discover(query: string) {
+    const key = query.toLowerCase();
+    const matches = this.getAll().filter((tool) => tool.isDeferredTool &&
+      (key.startsWith("select:") ? key.slice(7).trim() === tool.name :
+        `${tool.name} ${tool.schema.description}`.toLowerCase().includes(key)));
+    for (const match of matches) this.pending.add(match.name);
+    return matches;
+  }
+
+  activatePending() {
+    const size = this.active.size;
+    for (const name of this.pending) this.active.add(name);
+    this.pending.clear();
+    return this.active.size !== size;
+  }
+
   constructor(tools: readonly Tool[], { readOnly = false }: ToolRegistryOptions = {}) {
+    this.readOnly = readOnly;
     const registeredNames = new Set<string>();
     for (const tool of tools) {
       if (registeredNames.has(tool.name)) throw new Error(`工具重复注册：${tool.name}。`);
@@ -23,7 +43,7 @@ export class ToolRegistry {
   }
 
   getSortedTools(): Tool[] {
-    return this.getAll().sort((a, b) => {
+    return this.getAll().filter(({ name }) => this.get(name)).sort((a, b) => {
       if (a.name < b.name) return -1;
       if (a.name > b.name) return 1;
       return 0;
@@ -39,7 +59,8 @@ export class ToolRegistry {
   }
 
   get(name: string): Tool | undefined {
-    return this.tools.get(name);
+    const tool = this.tools.get(name);
+    return tool?.isDeferredTool && !this.active.has(name) ? undefined : tool;
   }
 
   toApiTools(): Anthropic.Tool[] {
@@ -58,7 +79,7 @@ export class ToolRegistry {
     try {
       const tool = this.get(name);
       if (!tool) throw new Error(`未知工具：${name}。`);
-      const content = await tool.call(input, context);
+      const content = await tool.call(input, { ...context, discover: this.discover.bind(this) });
       abortSignal?.throwIfAborted();
       return { ...result, content };
     } catch (error) {

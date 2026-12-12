@@ -13,7 +13,7 @@ const uiUrl = new URL("../src/ui/", import.meta.url).href;
 const hooks = registerHooks({
   resolve(specifier, context, nextResolve) {
     if (context.parentURL?.startsWith(uiUrl) && specifier.startsWith(".") && specifier.endsWith(".js")) {
-      if (["./message.js", "./use-terminal-size.js", "./use-streaming.js"].includes(specifier)) {
+      if (["./format-board.js", "./message.js", "./use-terminal-size.js", "./use-streaming.js"].includes(specifier)) {
         return nextResolve(specifier.slice(0, -3) + ".ts", context);
       }
       return nextResolve(specifier.slice(0, -3) + ".tsx", context);
@@ -28,6 +28,7 @@ const hooks = registerHooks({
     return { format: "module", source: code, shortCircuit: true };
   },
 });
+const { TaskPanel } = await import("../src/ui/task-panel.tsx");
 const { MessageList } = await import("../src/ui/message-list.tsx");
 const { parseCodeBlocks } = await import("../src/ui/code-block.tsx");
 const { messageFromOutput } = await import("../src/ui/message.ts");
@@ -184,4 +185,22 @@ test("10,000 deltas are batched and a fallback clears pending previews", async (
   assert.equal(stream.incomplete().length, 10000);
   stream.handle({ type: "text_done", content: "恢复" });
   assert.equal(stream.incomplete(), "");
+});
+
+test("task panel prioritizes active work and displays background progress in a short terminal", (t) => {
+  const stdout = new PassThrough();
+  let frame = "";
+  stdout.on("data", (chunk) => { frame = stripVTControlCharacters(chunk.toString()); });
+  const board = {
+    items: [
+      { status: "completed", content: "previous" },
+      { status: "pending", content: "later" },
+      { status: "in_progress", content: "current" },
+    ],
+    jobs: ["agent_1"],
+  };
+  const instance = render(createElement(TaskPanel, { rows: 11, board }), { stdout, debug: true, patchConsole: false });
+  t.after(() => instance.unmount());
+  assert.match(frame, /任务 1\/3[\s\S]*◉ current[\s\S]*另有 2 项[\s\S]*后台 agent_1/);
+  assert.doesNotMatch(frame, /previous|later/);
 });

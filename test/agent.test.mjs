@@ -93,12 +93,12 @@ test("interactive /tools lists the tools advertised to the model in each mode", 
     assert.equal(result.requests.length, 1);
     assert.deepEqual(result.requests[0].messages, [{ role: "user", content: "检查" }]);
     const listed = [...result.stderr.matchAll(/^([a-z_]+) \[(只读|可写)\] \[(并行|串行)\] (.+)$/gm)];
-    assert.match(result.stderr, new RegExp(`可用工具 · ${readOnly ? 4 : 7} 个`));
+    assert.match(result.stderr, new RegExp(`可用工具 · ${readOnly ? 6 : 10} 个`));
     assert.deepEqual(
       listed.map(([, name, , , description]) => ({ name, description })),
       result.requests[0].tools.map(({ name, description }) => ({ name, description })),
     );
-    assert.equal(listed.filter(([, , access]) => access === "可写").length, readOnly ? 0 : 3);
+    assert.equal(listed.filter(([, , access]) => access === "可写").length, readOnly ? 0 : 4);
     assert.deepEqual(listed.filter(([, , , mode]) => mode === "并行").map(([, name]) => name),
       ["get_working_directory", "glob", "grep", "read_file"]);
   }
@@ -149,7 +149,7 @@ test("one-shot read-only agent rejects write and Bash requests before they reach
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.requests.length, 2);
   for (const request of result.requests) {
-    assert.deepEqual(request.tools.map(({ name }) => name), ["get_working_directory", "glob", "grep", "read_file"]);
+    assert.deepEqual(request.tools.map(({ name }) => name), ["get_working_directory", "glob", "grep", "read_file", "todo_write", "tool_search"]);
   }
   const [write, shell, read] = result.requests[1].messages.at(-1).content;
   assert.deepEqual([write, shell].map(({ tool_use_id, is_error }) => [tool_use_id, is_error]), [
@@ -343,7 +343,7 @@ test("agent sends the full assistant turn and ordered tool results back to the m
   for (const request of result.requests) {
     assert.equal(request.model, "test-model");
     assert.equal(request.system, "test-system");
-    assert.deepEqual(request.tools.map(({ name }) => name), ["bash", "file_edit", "file_write", "get_working_directory", "glob", "grep", "read_file"]);
+    assert.deepEqual(request.tools.map(({ name }) => name), ["agent", "bash", "file_edit", "file_write", "get_working_directory", "glob", "grep", "read_file", "todo_write", "tool_search"]);
   }
   const firstResults = [initial, { role: "assistant", content }, {
     role: "user",
@@ -688,4 +688,102 @@ test("a rejected summary retries with less history and then resumes the main req
   assert.ok(first.messages[0].content.length > second.messages[0].content.length);
   assert.match(second.messages[0].content, /过去的目标/);
   assert.match(main.messages[0].content, /摘要/);
+});
+
+test("subagent runs the full loop with isolated messages and restricted tools", () => {
+  const result = runCLI([
+    { stop_reason: "tool_use", content: [toolUse("a", "agent", { task: "inspect", readOnly: true })] },
+    { stop_reason: "tool_use", content: [toolUse("b"), toolUse("c", "bash", { command: "echo bad" })] },
+    answer("child result"), answer("parent result"),
+  ]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "parent result\n");
+  const [, child, follow, parent] = result.requests;
+  assert.deepEqual(child.messages, [{ role: "user", content: "inspect" }]);
+  assert.ok(!child.tools.some((tool) => ["agent", "bash", "file_edit"].includes(tool.name)));
+  assert.equal(follow.messages.at(-1).content[0].content, cwd);
+  assert.equal(follow.messages.at(-1).content[1].is_error, true);
+  assert.equal(parent.messages.at(-1).content[0].content, "child result");
+  assert.equal(parent.messages.length, 3);
+});
+
+test("deferred skills activate next turn and inject knowledge only in tool results", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "skill-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(join(root, "SKILL.md"), "---\nname: test\n---\n# Hidden knowledge\nsecret sentence");
+  const load = toolUse("load", "skill", { name: "test" });
+  const result = runCLI([
+    { stop_reason: "tool_use", content: [toolUse("search", "tool_search", { query: "select:skill" }), load] },
+    { stop_reason: "tool_use", content: [load] },
+    answer("ok"),
+  ], ["agent", "--read-only", "read skill"], {}, undefined, root);
+  assert.equal(result.status, 0, result.stderr);
+  const [first, second, third] = result.requests;
+  assert.ok(!first.tools.some((tool) => tool.name === "skill"));
+  assert.equal(second.messages.at(-1).content[1].is_error, true);
+  assert.ok(second.tools.some((tool) => tool.name === "skill"));
+  assert.match(third.messages.at(-1).content[0].content, /secret sentence/);
+  for (const request of result.requests) assert.doesNotMatch(JSON.stringify(request.system), /secret sentence/);
+});
+
+test("task mode persists a graph, recovers across sessions and hides writes under read-only", (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "jackcli-task-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const request = (...content) => ({ stop_reason: "tool_use", content });
+  const create = (n, blockedBy) => toolUse("c" + n, "task_create", { title: "T" + n, description: "D", blockedBy });
+  const first = runCLI([
+    request(create(1, []), create(2, ["1"])),
+    request(toolUse("blocked", "task_update", { id: "2", status: "in_progress" })),
+    answer("ok"),
+  ], ["agent", "--task-mode", "task", "plan"], { JACKCLI_TASK_MODE: "todo" }, undefined, root);
+  assert.equal(first.status, 0, first.stderr);
+  assert.ok(!first.requests[0].tools.some((tool) => tool.name === "todo_write"));
+  assert.match(first.requests[2].messages.at(-1).content[0].content, /阻塞/);
+  const second = runCLI([
+    request(toolUse("list", "task_list"), toolUse("discover", "tool_search", { query: "select:task_get" })),
+    request(toolUse("get", "task_get", { id: "2" }), create(3, [])),
+    answer("done"),
+  ], ["agent", "--read-only", "inspect"], { JACKCLI_TASK_MODE: "task" }, undefined, root);
+  assert.equal(second.status, 0, second.stderr);
+  assert.deepEqual(JSON.parse(second.requests[1].messages.at(-1).content[0].content)[0].blocks, ["2"]);
+  const results = second.requests[2].messages.at(-1).content;
+  assert.deepEqual(JSON.parse(results[0].content).blockedBy, ["1"]);
+  assert.equal(results[1].is_error, true);
+  const third = runCLI([request(create(3, [])), answer("ok")],
+    ["agent", "--task-mode", "task", "continue"], {}, undefined, root);
+  assert.equal(third.status, 0, third.stderr);
+  assert.equal(JSON.parse(third.requests[1].messages.at(-1).content[0].content).id, "3");
+});
+
+test("fork skill respects parent read-only and returns only its final answer", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "jackcli-fork-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, ".skills", "review"), { recursive: true });
+  writeFileSync(join(root, ".skills", "review", "SKILL.md"), "---\nmode: fork\n---\n# Review\nReview this code.");
+  const result = runCLI([
+    { stop_reason: "tool_use", content: [toolUse("s", "tool_search", { query: "skill" })] },
+    { stop_reason: "tool_use", content: [toolUse("f", "skill", { name: "review" })] },
+    answer("reviewed"), answer("done"),
+  ], ["agent", "--read-only", "use skill"], {}, undefined, root);
+  assert.equal(result.status, 0, result.stderr);
+  const [, , child, parent] = result.requests;
+  assert.match(child.messages[0].content, /Review this code/);
+  assert.ok(!child.tools.some((t) => ["bash", "agent", "file_write"].includes(t.name)));
+  assert.doesNotMatch(JSON.stringify(parent.messages), /Review this code/);
+  assert.equal(parent.messages.at(-1).content[0].content, "reviewed");
+});
+
+test("plain todo progress never mixes with the final response", () => {
+  const update = (id, todos, merge) => ({
+    stop_reason: "tool_use", content: [toolUse(id, "todo_write", { todos, merge })],
+  });
+  const result = runCLI([
+    update("plan", [{ id: "a", content: "inspect code", status: "in_progress" }], false),
+    update("done", [{ id: "a", status: "completed" }], true),
+    answer("ok"),
+  ], ["agent", "--read-only", "plan"]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "ok\n");
+  assert.match(result.stderr, /任务 0\/1\n◉ inspect code/);
+  assert.match(result.stderr, /清单已清空/);
 });

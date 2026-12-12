@@ -184,18 +184,18 @@ test("tool registry rejects duplicate names", () => {
 });
 
 test("registry preserves registration order and sorts API declarations by name", async () => {
-  const readOnlyNames = ["get_working_directory", "read_file", "glob", "grep"];
+  const readOnlyNames = ["get_working_directory", "read_file", "glob", "grep", "todo_write", "tool_search", "skill"];
   const writableNames = ["bash", "file_write", "file_edit"];
   const names = (tools) => tools.map(({ name }) => name);
   const full = createToolRegistry(DEFAULT_CONFIG);
   const restricted = createToolRegistry(DEFAULT_CONFIG, { readOnly: true });
-  assert.deepEqual(names(full.getAll()), ["get_working_directory", "read_file", ...writableNames, "glob", "grep"]);
+  assert.deepEqual(names(full.getAll()), ["get_working_directory", "read_file", ...writableNames, "glob", "grep", "todo_write", "agent", "tool_search", "skill"]);
   assert.deepEqual(names(full.getReadOnly()), readOnlyNames);
-  assert.deepEqual(names(full.getWritable()), writableNames);
+  assert.deepEqual(names(full.getWritable()), [...writableNames, "agent"]);
   assert.deepEqual(names(restricted.getAll()), readOnlyNames);
   assert.deepEqual(names(restricted.getReadOnly()), readOnlyNames);
   assert.deepEqual(restricted.getWritable(), []);
-  assert.deepEqual(names(restricted.toApiTools()), [...readOnlyNames].sort());
+  assert.deepEqual(names(restricted.toApiTools()), readOnlyNames.filter((name) => name !== "skill").sort());
   const reversed = new ToolRegistry(full.getAll().reverse());
   assert.deepEqual(reversed.toApiTools(), full.toApiTools());
   assert.deepEqual((await new Agent({}, reversed, "/workspace").getSystemPrompt()).sections[1],
@@ -824,4 +824,234 @@ test("successful long-task compression resets failures and preserves the final e
   assert.equal(next[0].type, "compact_boundary");
   assert.deepEqual(next.slice(2), [messages[0], ...pair("last")]);
   assert.equal(manager.state.consecutiveFailures, 0);
+});
+
+test("todo merges are atomic, isolated, and clear on completion", async () => {
+  const { TodoStore } = await import("../src/agent/todo/todo-store.ts");
+  const store = new TodoStore();
+  const list = [{ id: "1", content: "one", status: "in_progress" }, { id: "2", content: "two", status: "pending" }];
+  store.update("a", list);
+  store.update("b", list);
+  const done = { id: "1", status: "completed" };
+  assert.throws(() => store.update("a", [done, done], true), /重复/);
+  assert.throws(() => store.update("a", [{ ...done, id: "2" }], true), /不允许/);
+  const start = { id: "2", status: "in_progress" };
+  assert.throws(() => store.update("a", [start], true), /最多/);
+  assert.deepEqual(store.get("a"), list);
+  assert.equal(store.update("a", [done, start], true)[1].content, "two");
+  assert.deepEqual(store.update("a", [{ ...done, id: "2" }], true), []);
+  assert.deepEqual(store.get("b"), list);
+});
+
+test("agent scope, depth guard and resource cleanup survive concurrent branches", async () => {
+  const { AgentContext, agentScope, currentAgent } = await import("../src/agent/runtime/agent-context.ts");
+  const { createSubagentContext } = await import("../src/agent/subagent/subagent-context.ts");
+  const root = new AgentContext("/project", true);
+  const first = createSubagentContext(root);
+  const second = createSubagentContext(root, false, true);
+  assert.equal(first.readOnly, true);
+  assert.notEqual(first.agentId, second.agentId);
+  assert.equal(first.parentAgentId, root.agentId);
+  assert.throws(() => createSubagentContext(createSubagentContext(createSubagentContext(first))), /最大/);
+  let cleaned = 0;
+  await Promise.all([first, second].map((child) => agentScope.run(child, async () => {
+    child.resources.add(() => { throw new Error("broken cleanup"); });
+    child.resources.add(async () => { cleaned++; });
+    await delay(1);
+    assert.equal(currentAgent(), child);
+    await child.dispose();
+  })));
+  assert.equal(cleaned, 2);
+  assert.equal(root.abortController.signal.aborted, false);
+});
+
+test("cancelling a parent interrupts a synchronous child and releases its resources", async () => {
+  const { currentAgent } = await import("../src/agent/runtime/agent-context.ts");
+  const parent = new AbortController();
+  let cleaned = false;
+  const client = { async streamMessage(messages, signal) {
+    if (!currentAgent().depth) return {
+      ...answer, stop_reason: "tool_use", content: [makeCall("agent", { task: "child" })],
+    };
+    currentAgent().resources.add(() => { cleaned = true; });
+    parent.abort();
+    signal.throwIfAborted();
+    assert.fail("child must stop");
+  } };
+  const agent = new Agent(client, createToolRegistry(DEFAULT_CONFIG), process.cwd());
+  await assert.rejects(agent.run("run", parent.signal), { name: "AbortError" });
+  assert.equal(cleaned, true);
+});
+
+test("remote skills require a configured HTTPS name, reject redirects and cap payloads", async (t) => {
+  const { remoteSkill } = await import("../src/agent/skills/skill-loader.ts");
+  const original = process.env.JACKCLI_REMOTE_SKILLS;
+  t.after(() => {
+    if (original === undefined) delete process.env.JACKCLI_REMOTE_SKILLS;
+    else process.env.JACKCLI_REMOTE_SKILLS = original;
+  });
+  process.env.JACKCLI_REMOTE_SKILLS = JSON.stringify({ good: "https://example.org/s", bad: "http://example.org/s" });
+  let body = "# Remote\nHello";
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    assert.equal(url.href, "https://example.org/s");
+    assert.equal(options.redirect, "error");
+    return new Response(body);
+  });
+  await assert.rejects(remoteSkill("unknown"), /未配置/);
+  await assert.rejects(remoteSkill("bad"), /HTTPS/);
+  assert.equal(await remoteSkill("good"), body);
+  body = "x".repeat(150000);
+  await assert.rejects(remoteSkill("good"), /128 KiB/);
+});
+
+test("task updates lock competing claims, validate cycles, replace both edges and recover journal", async (t) => {
+  const { TaskStore } = await import("../src/agent/tasks/task-store.ts");
+  const { createTask, updateTask } = await import("../src/agent/tasks/task-graph.ts");
+  const root = mkdtempSync(join(tmpdir(), "task-store-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const store = new TaskStore(root);
+  const add = (blockedBy = []) => store.change((tasks, id) => createTask(tasks, id, { title: id, description: id, blockedBy }));
+  const change = (input, owner = "main") => new TaskStore(root).change((tasks) => updateTask(tasks, input, owner));
+  const ids = await Promise.all([add(), add(), add()]);
+  assert.deepEqual(ids.map((item) => item.id).sort(), ["1", "2", "3"]);
+  await change({ id: "2", blockedBy: ["1"] });
+  await change({ id: "2", blocks: ["3"] });
+  await assert.rejects(change({ id: "1", blockedBy: ["3"] }), /循环/);
+  await assert.rejects(change({ id: "2", blockedBy: ["2"] }), /自身/);
+  await assert.rejects(change({ id: "2", blockedBy: ["4"] }), /不存在/);
+  assert.deepEqual((await store.list()).map((item) => item.blocks), [["2"], ["3"], []]);
+  await change({ id: "3", blockedBy: ["1"] });
+  assert.deepEqual((await store.list()).map((item) => item.blocks), [["2", "3"], [], []]);
+  const claims = await Promise.allSettled(["a", "b"].map((owner) => change({ id: "1", status: "in_progress" }, owner)));
+  assert.equal(claims.filter((result) => result.status === "fulfilled").length, 1);
+  const tasks = await store.list();
+  tasks[0].runner.pid = 2000000000;
+  tasks[0].title = "recovered";
+  writeFileSync(join(root, ".jackcli/tasks/pending.json"), JSON.stringify({ revision: "r", nextId: 4, tasks }));
+  assert.equal((await store.list())[0].status, "pending");
+  await add();
+  assert.equal((await store.list())[0].title, "recovered");
+  assert.equal(existsSync(join(root, ".jackcli/tasks/pending.json")), false);
+});
+
+test("background work outlives a parent turn, completes a task and delivers its notification once", async (t) => {
+  const { currentAgent } = await import("../src/agent/runtime/agent-context.ts");
+  const { TaskStore } = await import("../src/agent/tasks/task-store.ts");
+  const root = mkdtempSync(join(tmpdir(), "task-bg-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const gate = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const parent = new AbortController();
+  const requests = [];
+  let child;
+  const client = { async streamMessage(messages, signal) {
+    if (currentAgent().depth) {
+      child = currentAgent();
+      started.resolve();
+      await gate.promise;
+      signal.throwIfAborted();
+      return answer;
+    }
+    requests.push(messages);
+    if (requests.length === 1) return {
+      ...answer, stop_reason: "tool_use", content: [makeCall("agent", { task: "inspect", runInBackground: true })],
+    };
+    return answer;
+  } };
+  const config = { ...DEFAULT_CONFIG, taskMode: "task" };
+  const agent = new Agent(client, createToolRegistry(config), root, 5, undefined, config);
+  t.after(() => { gate.resolve(); return agent.runtime.dispose(); });
+  await agent.run("run", parent.signal);
+  parent.abort();
+  assert.equal(requests[1].at(-1).content[0].is_error, undefined, JSON.stringify(requests[1]));
+  await started.promise;
+  assert.ok(child.readOnly);
+  assert.equal(child.abortController.signal.aborted, false);
+  assert.equal((await new TaskStore(root).list())[0].status, "in_progress");
+  gate.resolve();
+  await agent.runtime.session.background.wait(new AbortController().signal);
+  assert.equal((await new TaskStore(root).list())[0].status, "completed");
+  await agent.run("check");
+  await agent.run("again");
+  assert.match(requests[2].at(-1).content, /<task-notification>.*completed/);
+  assert.equal(requests[3].filter((m) => String(m.content).includes("<task-notification>")).length, 1);
+});
+
+test("background limit, cancellation, failure and session shutdown keep jobs separate", async () => {
+  const { AgentContext } = await import("../src/agent/runtime/agent-context.ts");
+  const { createSubagentContext } = await import("../src/agent/subagent/subagent-context.ts");
+  const root = new AgentContext("/project", false);
+  const manager = root.session.background;
+  const start = () => {
+    const child = createSubagentContext(root, true, true);
+    const { signal } = child.abortController;
+    manager.start(child, "wait", () => delay(5000, "finished", { signal }));
+    return child;
+  };
+  const first = start();
+  const second = start();
+  start();
+  assert.throws(start, /上限/);
+  manager.cancel(first.agentId);
+  assert.ok(!second.abortController.signal.aborted);
+  await setImmediate();
+  assert.match(manager.notifications[0], /cancelled/);
+  manager.start(createSubagentContext(root, true, true), "fail", async () => { throw new Error("offline"); });
+  await root.dispose();
+  assert.ok(second.abortController.signal.aborted);
+  assert.equal(root.session.board.jobs.length, 0);
+  assert.equal(manager.notifications.filter((n) => n.includes("failed")).length, 1);
+  assert.equal(manager.notifications.filter((n) => n.includes("cancelled")).length, 3);
+});
+
+test("a failed background run releases a persisted task for retry", async (t) => {
+  const { currentAgent } = await import("../src/agent/runtime/agent-context.ts");
+  const { TaskStore } = await import("../src/agent/tasks/task-store.ts");
+  const root = mkdtempSync(join(tmpdir(), "task-retry-"));
+  const config = { ...DEFAULT_CONFIG, taskMode: "task" };
+  const client = { async streamMessage(messages) {
+    if (currentAgent().depth) throw new Error("offline");
+    return messages.length > 1 ? answer : {
+      ...answer, stop_reason: "tool_use", content: [makeCall("agent", { task: "inspect", runInBackground: true })],
+    };
+  } };
+  const agent = new Agent(client, createToolRegistry(config), root, 5, undefined, config);
+  t.after(async () => {
+    await agent.runtime.dispose();
+    rmSync(root, { recursive: true, force: true });
+  });
+  await agent.run("run");
+  await agent.runtime.session.background.wait(new AbortController().signal);
+  const [task] = await new TaskStore(root).list();
+  assert.equal(task.status, "pending");
+  assert.equal(task.runner, undefined);
+  assert.equal(task.assignee, undefined);
+});
+
+test("child cleanup runs in its own scope, including MCP callbacks, and abort only propagates downward", async () => {
+  const { AgentContext, currentAgent } = await import("../src/agent/runtime/agent-context.ts");
+  const { createSubagentContext } = await import("../src/agent/subagent/subagent-context.ts");
+  const root = new AgentContext("/project", false);
+  const child = createSubagentContext(root);
+  const asyncChild = createSubagentContext(root, true, true);
+  const closed = [];
+  const mcp = { async close() { await setImmediate(); closed.push(currentAgent().agentId); } };
+  child.registerCleanup(() => mcp.close());
+  root.abortController.abort();
+  assert.ok(child.abortController.signal.aborted);
+  assert.ok(!asyncChild.abortController.signal.aborted);
+  await child.dispose();
+  await child.dispose();
+  await asyncChild.dispose();
+  assert.deepEqual(closed, [child.agentId]);
+});
+
+test("skill metadata and malformed headers have deterministic behavior", async () => {
+  const { parseSkillFile } = await import("../src/agent/skills/skill-loader.ts");
+  const simple = parseSkillFile("# Example\n\nDescription\n", "fallback");
+  assert.equal(simple.name, "Example");
+  assert.equal(simple.description, "Description");
+  assert.equal(simple.mode, "inline");
+  assert.throws(() => parseSkillFile("---\nname: example\n", "x"), /frontmatter/);
+  assert.throws(() => parseSkillFile("---\nmode: unexpected\n---\nText", "x"), /未知技能模式/);
 });

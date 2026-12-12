@@ -1,3 +1,4 @@
+import { agentScope } from "../runtime/agent-context.js";
 import type { AppConfig } from "../../config.js";
 import { execShell, TOOL_SHELL } from "../../shell.js";
 import { buildTool } from "../tool.js";
@@ -22,7 +23,10 @@ export function createBashTool({ shellTimeoutMs, shellMaxOutputBytes }: BashSett
         throw new Error('bash 只接受一个非空字符串参数，例如 {"command":"pwd"}。');
       }
 
-      const result = await execShell(input.command, shellTimeoutMs, shellMaxOutputBytes, { cwd, signal: abortSignal });
+      const agent = agentScope.getStore();
+      const result = await execShell(input.command, shellTimeoutMs, shellMaxOutputBytes, {
+        cwd, signal: abortSignal, resources: agent?.depth ? agent.resources : undefined,
+      });
       const output = [`exit code: ${result.exitCode}`];
       if (result.timedOut) output.push(`[超时] 命令超过 ${shellTimeoutMs} 毫秒。`);
       if (result.error) output.push(result.error);

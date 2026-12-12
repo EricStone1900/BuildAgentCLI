@@ -1,3 +1,4 @@
+import { TaskPanel } from "./task-panel.js";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { finishStartup } from "../perf.js";
 import { Box, useApp, useInput } from "ink";
@@ -21,7 +22,7 @@ import { useTerminalSize } from "./use-terminal-size.js";
 const THINKING = "正在思考";
 
 export type ReplScreenProps = {
-  agent: Pick<Agent, "run">;
+  agent: Pick<Agent, "run"> & Partial<Pick<Agent, "runtime" | "toolCount">>;
   version: string;
   model: string;
   cwd: string;
@@ -55,6 +56,12 @@ export function ReplScreen({
     const message = { ...content, id: nextId.current++, timestamp: Date.now() };
     setMessages((previous) => [...previous, message]);
   }
+
+  const [board, setBoard] = useState(agent.runtime?.session.board);
+  useEffect(() => agent.runtime?.session.subscribe((next, notice) => {
+    setBoard(next);
+    if (notice) addMessage({ type: "system", content: cleanMessageText(notice) });
+  }), [agent]);
 
   const stream = useStreaming((content) => addMessage({ type: "system", content }));
   useInput((value, key) => {
@@ -173,13 +180,14 @@ export function ReplScreen({
   return (
     <Box flexDirection="column">
       {showWelcome
-        ? <Welcome version={version} model={model} cwd={cwd} toolCount={toolCount} readOnly={readOnly}
+        ? <Welcome version={version} model={model} cwd={cwd} toolCount={agent.toolCount ?? toolCount} readOnly={readOnly}
           columns={columns} rows={rows} />
         : <MessageList messages={messages} compact={rows <= 12} />}
       {stream.latest && <ThinkingBlock thought={stream.latest} expanded={stream.expanded} />}
       {text.trim() && <StreamingMessage content={text} cursor={!tool && !thinking} />}
       {tool && <StreamingTool {...tool} />}
       {usage && <UsageMessage content={usage} />}
+      {board && (board.items.length > 0 || board.jobs.length > 0) && <TaskPanel board={board} rows={rows} />}
       {showSpinner && (
         <Box paddingX={1}>
           <Spinner label={parallel
@@ -189,7 +197,7 @@ export function ReplScreen({
       )}
       <PromptInput history={inputHistory} onSubmit={submit} onInterrupt={interrupt} onExit={requestExit}
         disabled={runningLabel !== null} />
-      <StatusBar model={model} messageCount={messages.length} toolCount={toolCount}
+      <StatusBar model={model} messageCount={messages.length} toolCount={agent.toolCount ?? toolCount}
         readOnly={readOnly} isRunning={runningLabel !== null} columns={columns} />
     </Box>
   );
