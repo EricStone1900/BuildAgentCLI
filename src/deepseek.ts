@@ -1,5 +1,6 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { withRetry } from "./retry.js";
+import { CostTracker, getTokenUsage } from "./cost.js";
 
 export type ChatMessage = {
   role: "user" | "assistant";
@@ -13,15 +14,6 @@ export type ChatReply = {
   stopReason: string | null;
 };
 
-export function getTokenUsage({ usage }: Anthropic.Message) {
-  return {
-    inputTokens: usage.input_tokens +
-      (usage.cache_read_input_tokens ?? 0) +
-      (usage.cache_creation_input_tokens ?? 0),
-    outputTokens: usage.output_tokens,
-  };
-}
-
 export function toChatReply(response: Anthropic.Message): ChatReply {
   const text = response.content
     .flatMap((block) => (block.type === "text" ? [block.text] : []))
@@ -34,16 +26,12 @@ export function toChatReply(response: Anthropic.Message): ChatReply {
 }
 
 export function createDeepSeekClient(
-  { model, systemPrompt }: { model?: string; systemPrompt?: string } = {},
+  { model, systemPrompt, apiKey }: { model: string; systemPrompt?: string; apiKey?: string },
+  onUsage?: (cost: CostTracker) => void,
 ) {
-  const apiKey = process.env.DS_API_KEY?.trim();
-  if (!apiKey) {
-    throw new Error("请在环境变量或当前目录的 .env 中设置 DS_API_KEY。");
-  }
-
-  const modelName = model ?? (process.env.MODEL_NAME?.trim() || "deepseek-flash");
+  const cost = new CostTracker(model);
   const client = new Anthropic({
-    apiKey,
+    apiKey: apiKey ?? null,
     baseURL: "https://api.deepseek.com/anthropic",
     timeout: 60_000,
     maxRetries: 0,
@@ -54,10 +42,12 @@ export function createDeepSeekClient(
     signal?: AbortSignal,
     tools?: Anthropic.Tool[],
   ): Promise<Anthropic.Message> {
+    if (!apiKey) throw new Error("请在环境变量或当前目录的 .env 中设置 DS_API_KEY。");
+
     try {
-      return await withRetry(() => client.messages.create(
+      const response = await withRetry(() => client.messages.create(
         {
-          model: modelName,
+          model,
           max_tokens: 1024,
           thinking: { type: "disabled" },
           system: systemPrompt,
@@ -66,6 +56,9 @@ export function createDeepSeekClient(
         },
         { signal },
       ), signal);
+      cost.record(getTokenUsage(response));
+      onUsage?.(cost);
+      return response;
     } catch (error) {
       signal?.throwIfAborted();
       if (error instanceof Anthropic.APIConnectionTimeoutError) {
@@ -87,6 +80,7 @@ export function createDeepSeekClient(
   }
 
   return {
+    cost,
     completeMessage,
     async complete(messages: ChatMessage[], signal?: AbortSignal): Promise<ChatReply> {
       return toChatReply(await completeMessage(messages, signal));

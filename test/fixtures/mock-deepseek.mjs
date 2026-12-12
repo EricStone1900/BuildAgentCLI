@@ -1,6 +1,8 @@
 import { createRequire, syncBuiltinESMExports } from "node:module";
 
-const timers = createRequire(import.meta.url)("node:timers/promises");
+const require = createRequire(import.meta.url);
+const timers = require("node:timers/promises");
+if (process.env.MOCK_CONFIG_HOME) require("node:os").homedir = () => process.env.MOCK_CONFIG_HOME;
 const realDelay = timers.setTimeout;
 timers.setTimeout = async (milliseconds, value, options) => {
   console.error(`[mock delay] ${milliseconds}`);

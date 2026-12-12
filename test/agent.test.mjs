@@ -58,6 +58,51 @@ test("interactive agent /history reports each content block type and its message
   ].join("\n")), result.stderr);
 });
 
+test("chat /cost shows cached and uncached usage and CNY estimates across prompts", () => {
+  const responses = [
+    { ...answer("一"), usage: { input_tokens: 900000, cache_creation_input_tokens: 100000,
+      cache_read_input_tokens: 1000000, output_tokens: 1000000 } },
+    { ...answer("二"), usage: { input_tokens: 1000000, output_tokens: 0 } },
+  ];
+  const result = runCLI(responses, ["chat", "-m", "deepseek-flash"], {}, "/cost\n一\n二\n/cost\n/cost\nexit\n");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "一\n二\n");
+  assert.equal(result.requests.length, 2);
+  assert.deepEqual(result.requests[1].messages.map(({content}) => content), ["一", "一", "二"]);
+  const [, empty, populated, repeated] = result.stderr.trim().split("[会话成本]");
+  assert.match(empty, /已返回用量的 API 请求 0 次/);
+  assert.match(empty, /预估总费用 ¥0/);
+  assert.match(empty, /会话累计 · 输入 3000000 tokens \| 输出 1000000 tokens/);
+  assert.match(populated, /已返回用量的 API 请求 2 次/);
+  assert.match(populated, /输入 3000000 tokens（缓存命中 1000000，未命中 2000000，命中率 33.3%）/);
+  assert.match(populated, /合计 4000000 tokens/);
+  assert.match(populated, /预估输入费用 ¥2\.02000000–¥4\.04000000 \| 预估输出费用 ¥4\.00000000–¥8\.00000000/);
+  assert.match(populated, /预估总费用 ¥6\.02000000–¥12\.04000000/);
+  assert.equal(populated.trim(), repeated.trim());
+});
+
+test("agent /cost retains truncated and tool responses across rollback and counts a retry success once", () => {
+  const result = runCLI([
+    { stop_reason: "tool_use", content: [toolUse("cwd")] },
+    { stop_reason: "max_tokens", content: [textBlock("截断")] },
+    { status: 503 }, answer("完成"),
+  ], ["agent", "-m", "custom-model"], {}, "任务\n/history\n重试\n/cost\nexit\n");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.requests.length, 4);
+  assert.match(result.stderr, /消息历史 · 0 条/);
+  assert.match(result.stderr, /已返回用量的 API 请求 3 次/);
+  assert.match(result.stderr, /输入 24 tokens（缓存命中 9，未命中 15，命中率 37.5%）/);
+  assert.match(result.stderr, /输出 6 tokens \| 合计 30 tokens/);
+  assert.match(result.stderr, /预估总费用 未知（缺少模型定价）/);
+});
+
+test("ask prints the Pro session estimate to stderr", () => {
+  const result = runCLI([answer("完成")], ["ask", "-m", "deepseek-v4-pro", prompt]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "完成\n");
+  assert.match(result.stderr, /会话累计 · 输入 8 tokens \| 输出 2 tokens \| 预估费用 ¥0\.00004995–¥0\.00009990/);
+});
+
 test("agent can finish in one request", () => {
   const result = runCLI([answer("你好")]);
   assert.equal(result.status, 0, result.stderr);

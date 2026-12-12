@@ -92,5 +92,5 @@ export function formatConversationStats(messages: AgentMessage[]): string {
 
   const usage = `输入 ${inputTokens} tokens | 输出 ${outputTokens} tokens | 最后响应停止原因 ${stopReason ?? "未知"}`;
   const countsSummary = `消息 ${messages.length} 条（用户 ${counts.user}，助手 ${counts.assistant}，工具 ${counts.tool_result}，工具结果 ${toolResults} 个）`;
-  return `[${usage} | ${countsSummary}]`;
+  return `[消息历史 · ${usage} | ${countsSummary}]`;
 }

@@ -1,29 +1,26 @@
 #!/usr/bin/env node
 
 import { createRequire } from "node:module";
-import { loadEnvFile } from "node:process";
-import { Command, InvalidArgumentError } from "commander";
+import { Command } from "commander";
 import { Agent } from "./agent/agent.js";
 import { printReply, runChat, runConversation } from "./chat.js";
 import { createDeepSeekClient } from "./deepseek.js";
-import { DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS, execShell } from "./shell.js";
+import { formatConfig, loadConfig } from "./config.js";
+import { execShell } from "./shell.js";
 
 type ChatOptions = {
   model?: string;
   system?: string;
+  maxTurns?: string;
 };
 
-function createClientForCommand(command: Command) {
-  const { model, system } = command.optsWithGlobals<ChatOptions>();
-  try {
-    loadEnvFile();
-  } catch (error) {
-    if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
-      throw error;
-    }
-  }
+function configForCommand(command: Command) {
+  const { model, system, maxTurns } = command.optsWithGlobals<ChatOptions>();
+  return loadConfig({ model, systemPrompt: system, maxTurns });
+}
 
-  return createDeepSeekClient({ model, systemPrompt: system });
+function createClient(config: ReturnType<typeof loadConfig>) {
+  return createDeepSeekClient({ ...config.values, apiKey: config.apiKey }, (cost) => console.error(cost.summary()));
 }
 
 const require = createRequire(import.meta.url);
@@ -36,13 +33,7 @@ const program = new Command()
   .helpOption("-h, --help", "显示帮助")
   .configureHelp({ showGlobalOptions: true })
   .showHelpAfterError("运行 jackcli --help 查看用法。")
-  .option("-m, --model <模型>", "指定模型，默认使用 MODEL_NAME 或 deepseek-flash", (value) => {
-    const model = value.trim();
-    if (!model || model.startsWith("-")) {
-      throw new InvalidArgumentError("请输入有效的模型名称。");
-    }
-    return model;
-  })
+  .option("-m, --model <模型>", "指定模型")
   .option("-s, --system <提示词>", "设置系统提示词");
 
 program
@@ -50,7 +41,8 @@ program
   .description("开始多轮对话")
   .helpOption("-h, --help", "显示帮助")
   .action(async (_options: ChatOptions, command: Command) => {
-    await runChat(createClientForCommand(command));
+    const config = configForCommand(command);
+    await runChat(createClient(config), () => formatConfig(config));
   });
 
 program
@@ -63,7 +55,7 @@ program
     if (!prompt) {
       throw new Error('请提供问题，例如 jackcli ask "什么是 AI Agent？"。');
     }
-    const client = createClientForCommand(command);
+    const client = createClient(configForCommand(command));
     await runUntilInterrupted("请求已中断。", async (signal) => {
       printReply(await client.complete([{ role: "user", content: prompt }], signal));
     });
@@ -73,16 +65,19 @@ program
   .command("agent")
   .argument("[问题...]", "要交给 Agent 的任务，省略时进入交互模式")
   .description("运行可调用工具的 Agent")
+  .option("--max-turns <轮次>", "设置 Agent 最大模型轮次")
   .helpOption("-h, --help", "显示帮助")
   .action(async (words: string[] = [], _options: ChatOptions, command: Command) => {
     const prompt = words.join(" ").trim();
     if (words.length > 0 && !prompt) throw new Error('请提供任务，例如 jackcli agent "当前工作目录是什么？"。');
 
-    const agent = new Agent(createClientForCommand(command));
+    const config = configForCommand(command);
+    const client = createClient(config);
+    const agent = new Agent(client, config.values.maxTurns);
     if (!prompt) {
       await runConversation(async (input, signal) => {
         console.log(await agent.run(input, signal));
-      }, () => agent.describeHistory());
+      }, () => agent.describeHistory(), () => formatConfig(config), () => client.cost.describe());
       return;
     }
 
@@ -111,19 +106,15 @@ program
   .command("exec <command>")
   .description("执行 shell 命令，包含危险命令检查、超时和输出限制")
   .helpOption("-h, --help", "显示帮助")
-  .option("-t, --timeout <ms>", "超时时间（毫秒）", (value) => {
-    const timeout = Number(value);
-    if (!/^\d+$/.test(value) || timeout < 1 || timeout > MAX_TIMEOUT_MS) {
-      throw new InvalidArgumentError(`超时时间必须是 1 到 ${MAX_TIMEOUT_MS} 之间的整数。`);
-    }
-    return timeout;
-  }, DEFAULT_TIMEOUT_MS)
-  .action(async (command: string, options: { timeout: number }) => {
-    const result = await execShell(command, options.timeout);
+  .option("-t, --timeout <ms>", "超时时间（毫秒）")
+  .option("--max-output-bytes <bytes>", "stdout 和 stderr 各自的最大字节数")
+  .action(async (command: string, options: { timeout?: string; maxOutputBytes?: string }) => {
+    const { values } = loadConfig({ shellTimeoutMs: options.timeout, shellMaxOutputBytes: options.maxOutputBytes });
+    const result = await execShell(command, values.shellTimeoutMs, values.shellMaxOutputBytes);
     if (result.stdout) process.stdout.write(result.stdout);
     if (result.stderr) process.stderr.write(result.stderr);
     if (result.error) console.error(result.error);
-    if (result.timedOut) console.error(`[超时] 命令超过 ${options.timeout} 毫秒。`);
+    if (result.timedOut) console.error(`[超时] 命令超过 ${values.shellTimeoutMs} 毫秒。`);
     process.exitCode = result.exitCode;
   });
 

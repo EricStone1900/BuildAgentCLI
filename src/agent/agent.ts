@@ -1,4 +1,6 @@
-import { getTokenUsage, toChatReply, type createDeepSeekClient } from "../deepseek.js";
+import { toChatReply, type createDeepSeekClient } from "../deepseek.js";
+import { getTokenUsage } from "../cost.js";
+import { DEFAULT_CONFIG } from "../config.js";
 import { formatHistory } from "../history.js";
 import {
   formatConversationStats,
@@ -9,13 +11,14 @@ import {
 } from "./messages.js";
 import { runTool, tools } from "./tools.js";
 
-const MAX_TURNS = 10;
-
 export class Agent {
   private readonly history: AgentMessage[] = [];
   private running = false;
 
-  constructor(private readonly client: Pick<ReturnType<typeof createDeepSeekClient>, "completeMessage">) {}
+  constructor(
+    private readonly client: Pick<ReturnType<typeof createDeepSeekClient>, "completeMessage">,
+    private readonly maxTurns = DEFAULT_CONFIG.maxTurns,
+  ) {}
 
   describeHistory(): string {
     return formatHistory(this.history);
@@ -30,7 +33,7 @@ export class Agent {
     let completed = false;
 
     try {
-      while (turns < MAX_TURNS) {
+      while (turns < this.maxTurns) {
         signal?.throwIfAborted();
         turns++;
         const response = await this.client.completeMessage(toApiMessages(this.history), signal, tools);
@@ -61,7 +64,7 @@ export class Agent {
         }
 
         // 最后一轮若仍请求工具，下一轮已无法把结果发给模型。
-        if (turns === MAX_TURNS) break;
+        if (turns === this.maxTurns) break;
 
         const toolResults = [];
         for (const call of toolCalls) {
@@ -78,7 +81,7 @@ export class Agent {
         });
       }
 
-      throw new Error(`Agent 已达到 ${MAX_TURNS} 轮模型请求上限。`);
+      throw new Error(`Agent 已达到 ${this.maxTurns} 轮模型请求上限。`);
     } finally {
       const currentRun = this.history.slice(start);
       const stats = formatConversationStats(this.history);

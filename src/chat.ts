@@ -11,19 +11,21 @@ export function printReply(reply: ChatReply, historyLength?: number) {
   );
 }
 
-export async function runChat(client: ReturnType<typeof createDeepSeekClient>) {
+export async function runChat(client: ReturnType<typeof createDeepSeekClient>, describeConfig: () => string) {
   const history: ChatMessage[] = [];
   await runConversation(async (prompt, signal) => {
     const userMessage = { role: "user", content: prompt } as const;
     const reply = await client.complete([...history, userMessage], signal);
     history.push(userMessage, { role: "assistant", content: reply.text });
     printReply(reply, history.length);
-  }, () => formatHistory(history));
+  }, () => formatHistory(history), describeConfig, () => client.cost.describe());
 }
 
 export async function runConversation(
   onPrompt: (prompt: string, signal: AbortSignal) => Promise<void>,
   describeHistory: () => string,
+  describeConfig: () => string,
+  describeCost: () => string,
 ) {
   const interactive = Boolean(stdin.isTTY && stderr.isTTY);
   const lines = createInterface({ input: stdin, output: stderr, terminal: interactive, prompt: "你: " });
@@ -39,7 +41,7 @@ export async function runConversation(
 
   try {
     if (interactive) {
-      console.error("输入 /history 查看消息结构，输入 exit 或按 Ctrl+D 退出。");
+      console.error("输入 /history 查看消息结构，/config 查看配置，/cost 查看会话成本，输入 exit 或按 Ctrl+D 退出。");
       lines.prompt();
     }
 
@@ -49,6 +51,10 @@ export async function runConversation(
 
       if (prompt === "/history") {
         console.error(describeHistory());
+      } else if (prompt === "/config") {
+        console.error(describeConfig());
+      } else if (prompt === "/cost") {
+        console.error(describeCost());
       } else if (prompt) {
         try {
           await onPrompt(prompt, controller.signal);

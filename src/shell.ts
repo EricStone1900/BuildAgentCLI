@@ -2,10 +2,9 @@ import { spawn } from "node:child_process";
 import { constants } from "node:os";
 import { StringDecoder } from "node:string_decoder";
 
-export const DEFAULT_TIMEOUT_MS = 30_000;
-export const MAX_TIMEOUT_MS = 2_147_483_647;
+import { DEFAULT_CONFIG, MAX_SHELL_TIMEOUT_MS } from "./config.js";
+
 const KILL_GRACE_MS = 3_000;
-const MAX_OUTPUT_BYTES = 1024 * 1024;
 
 const dangerousCommands = [
   { pattern: /\brm\s+(?:[^\n;&|]*?\s)?["']?\/+(?:\*)?["']?(?=$|[\s;&|<>])/, reason: "删除根目录或其内容" },
@@ -28,14 +27,14 @@ type ShellResult = {
   error?: string;
 };
 
-function collectOutput() {
+function collectOutput(maxBytes: number) {
   const chunks: Buffer[] = [];
   let size = 0;
   let truncated = false;
 
   return {
     append(chunk: Buffer) {
-      const remaining = MAX_OUTPUT_BYTES - size;
+      const remaining = maxBytes - size;
       if (chunk.length > remaining) truncated = true;
       if (remaining === 0) return;
       const kept = chunk.subarray(0, remaining);
@@ -51,7 +50,11 @@ function collectOutput() {
   };
 }
 
-export async function execShell(command: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<ShellResult> {
+export async function execShell(
+  command: string,
+  timeoutMs = DEFAULT_CONFIG.shellTimeoutMs,
+  maxOutputBytes = DEFAULT_CONFIG.shellMaxOutputBytes,
+): Promise<ShellResult> {
   const failure = (error: string): ShellResult => ({
     stdout: "", stderr: "", exitCode: 1, timedOut: false, error,
   });
@@ -59,9 +62,10 @@ export async function execShell(command: string, timeoutMs = DEFAULT_TIMEOUT_MS)
   if (!command.trim()) return failure("请提供要执行的命令。");
   const danger = isDangerous(command);
   if (danger) return failure(`[安全拦截] ${danger}。`);
-  if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_TIMEOUT_MS) {
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_SHELL_TIMEOUT_MS) {
     return failure("超时时间超出允许范围。");
   }
+  if (!Number.isSafeInteger(maxOutputBytes) || maxOutputBytes < 1) return failure("输出字节限制必须是正整数。");
   if (process.platform === "win32") return failure("exec 需要支持 Unix 进程组的环境。");
 
   return new Promise((resolve) => {
@@ -70,8 +74,8 @@ export async function execShell(command: string, timeoutMs = DEFAULT_TIMEOUT_MS)
       detached: true,
       stdio: ["ignore", "pipe", "pipe"],
     });
-    const stdout = collectOutput();
-    const stderr = collectOutput();
+    const stdout = collectOutput(maxOutputBytes);
+    const stderr = collectOutput(maxOutputBytes);
     let error: string | undefined;
     let exitCode = 1;
     let closed = false;

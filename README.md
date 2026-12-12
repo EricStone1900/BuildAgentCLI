@@ -26,7 +26,7 @@ jackcli ask -m deepseek-flash -s "请简洁回答" "用一句话解释什么是 
 jackcli --version
 ```
 
-模型选择顺序为 `--model`（`-m`）、`MODEL_NAME`、`deepseek-flash`。`--system`（`-s`）会作为系统提示词发送给 DeepSeek，在 `chat` 的每一轮都生效。
+`--system`（`-s`）会作为系统提示词发送给 DeepSeek，在 `chat` 的每一轮都生效。
 
 在 `chat` 中输入 `exit` 或按 Ctrl+D 退出。对话历史保存在当前进程中，每轮会随问题一起发给 DeepSeek。回答写入 stdout，token 用量、停止原因和错误信息写入 stderr。
 
@@ -34,13 +34,35 @@ jackcli --version
 
 也可以运行 `npm start -- chat`。运行 `npm run typecheck` 可单独检查类型。
 
+## 会话成本
+
+`ask`、`chat` 和 `agent` 每收到一次模型响应，就在 stderr 显示会话累计输入、输出 token 和预估费用。交互中输入 `/cost` 可查看模型、已返回用量的请求次数、缓存命中率、输入和输出的分项费用以及合计。这个命令在本地执行，可在首轮提问前使用。
+
+一次 Agent 任务可能多次请求模型，每次返回的用量都计入会话，包括输出截断或随后回滚的轮次。请求失败或中断时，只累计已经收到的用量。退出进程后统计清零。
+
+人民币估算区间的两端分别按空闲和高峰费率计算，缓存命中的输入单独计价。内置价格核对日期为 2026-12-12，未知模型仍统计 token，并将费用标为未知。实际费用以服务商账单为准。[DeepSeek 官方定价](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/)
+
+## 配置
+
+每个字段独立按 **CLI 参数 > 环境变量 > 项目配置 > 全局配置 > 默认值** 取值。已导出的环境变量优先于当前目录 `.env` 中的同名变量。项目配置使用从当前目录向上找到的最近一份 `.jackcli.json`，全局配置位于 `~/.jackcli/config.json`。两个 JSON 文件都可以只写需要覆盖的字段，例如 `{"maxTurns": 6}`。
+
+| JSON 字段 | CLI 参数 | 环境变量 | 默认值 |
+| --- | --- | --- | --- |
+| `model` | `-m, --model` | `MODEL_NAME` | `deepseek-flash` |
+| `systemPrompt` | `-s, --system` | `JACKCLI_SYSTEM_PROMPT` | 未设置 |
+| `maxTurns` | `agent --max-turns` | `JACKCLI_MAX_TURNS` | 10 |
+| `shellTimeoutMs` | `exec -t, --timeout` | `JACKCLI_SHELL_TIMEOUT_MS` | 30,000 毫秒 |
+| `shellMaxOutputBytes` | `exec --max-output-bytes` | `JACKCLI_SHELL_MAX_OUTPUT_BYTES` | stdout、stderr 各 1 MiB |
+
+在 `chat` 和交互式 `agent` 中输入 `/config`，即可查看每项的生效值和来源。`DS_API_KEY` 从环境变量或当前目录的 `.env` 读取，不在 `/config` 中显示。
+
 ## 运行 Agent
 
 ```sh
 jackcli agent "请调用工具并告诉我当前工作目录的绝对路径"
 ```
 
-`agent` 在一次任务中可多次请求 DeepSeek。模型可以调用 `get_working_directory` 获取当前工作目录，也可以调用 `read_file` 读取本地 UTF-8 文本。`read_file` 接受绝对路径或相对于当前目录的路径，最多返回 10,000 字节，文件内容会发送给 DeepSeek。每次任务最多请求模型 10 次，可按 Ctrl+C 中断。
+`agent` 在一次任务中可多次请求 DeepSeek。模型可以调用 `get_working_directory` 获取当前工作目录，也可以调用 `read_file` 读取本地 UTF-8 文本。`read_file` 接受绝对路径或相对于当前目录的路径，最多返回 10,000 字节，文件内容会发送给 DeepSeek。每次任务默认最多请求模型 10 次，可按 Ctrl+C 中断。
 
 单条工具结果与同一轮的工具输出总量都以 10,000 字符为上限。超出时会截断内容，预算用完后为后续调用回传简短提示。最终回答写入 stdout，对话记录、工具摘要和累计用量写入 stderr。
 
@@ -53,6 +75,6 @@ jackcli exec "printf 'hello\n'"
 jackcli exec --timeout 1000 "sleep 5"
 ```
 
-默认超时为 30 秒，可用 `-t` 或 `--timeout` 以毫秒为单位设置。超时会终止进程组并返回退出码 `124`。stdout 和 stderr 各最多保留 1 MiB，超出时会标记截断。
+默认超时为 30 秒，可用 `-t` 或 `--timeout` 以毫秒为单位设置。超时会终止进程组并返回退出码 `124`。stdout 和 stderr 默认各最多保留 1 MiB，可用 `--max-output-bytes` 修改，超出时会标记截断。
 
 危险命令检查在启动进程前运行，用于拦截常见的危险写法。命令仍以当前用户的权限执行，请只传入你信任的命令。

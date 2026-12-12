@@ -1,0 +1,6 @@
+{
+  "model": "deepseek-flash",
+  "maxTurns": 10,
+  "shellTimeoutMs": 30000,
+  "shellMaxOutputBytes": 1048576
+}
